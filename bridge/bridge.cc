@@ -7,11 +7,11 @@
 #include <cstring>
 #include <deque>
 #include <map>
-#include <mutex>
 #include <utility>
 
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "base/synchronization/lock.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/threading/thread.h"
 #include "base/time/time.h"
@@ -565,8 +565,8 @@ CNB_EXPORT int cnb_start(const char* proxy, const char* rules) {
     return net::ERR_INVALID_ARGUMENT;
   }
   // Serialized: one configuration wins; a failed one leaves nothing behind.
-  static base::NoDestructor<std::mutex> lock;
-  std::lock_guard<std::mutex> guard(*lock);
+  static base::NoDestructor<base::Lock> lock;
+  base::AutoLock guard(*lock);
   static base::NoDestructor<Runtime> instance;
   if (runtime.load() || !instance->Start(proxy, rules ? rules : "")) {
     return net::ERR_FAILED;
