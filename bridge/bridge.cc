@@ -1,12 +1,13 @@
 // Build inside the pinned NaiveProxy Chromium tree.
-#define TROJAN_NET_IMPLEMENTATION
-#include "net/tools/naive/trojan_bridge.h"
+#define CNB_IMPLEMENTATION
+#include "net/tools/naive/cnb_bridge.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <utility>
 
 #include "base/functional/bind.h"
@@ -34,21 +35,21 @@
 
 // Reuse NaiveProxy's exact context setup for authentication, TLS and QUIC.
 // Its executable entry point and listeners are never invoked.
-#define main TrojanUnusedNaiveMain
+#define main CnbUnusedNaiveMain
 #include "net/tools/naive/naive_proxy_bin.cc"
 #undef main
 
 namespace {
 
 constexpr size_t kMaxChunk = 64 * 1024;
-// Data queued per tunnel in each direction: read ahead while Rust is busy, and
-// written behind it. Reads pause and Rust writes wait when it is full.
+// Data queued per tunnel in each direction: read ahead while the caller is busy,
+// and written behind it. Reads pause and writes wait when it is full.
 constexpr size_t kQueueLimit = 256 * 1024;
 // A closed tunnel still sends what was queued, for at most this long.
 constexpr base::TimeDelta kLingerLimit = base::Seconds(30);
 
 struct Completion {
-  trojan_net_done callback = nullptr;
+  cnb_done callback = nullptr;
   void* context = nullptr;
 
   void Complete(int result, const char* data = nullptr) {
@@ -67,16 +68,17 @@ struct Tunnel {
   std::unique_ptr<net::HostResolver::ResolveHostRequest> resolve;
   std::unique_ptr<net::StreamSocket> transport;
   std::unique_ptr<net::StreamSocket> direct;
-  // Write queue: a Rust write completes once queued (or once there is room);
-  // Chromium sends the queue behind it, one buffer at a time.
+  // Write queue: a write completes once accepted into `outgoing`; Chromium
+  // sends the queue behind it, one buffer at a time. A write that does not fit
+  // waits in `pending_write` (not sent) until there is room.
   std::deque<scoped_refptr<net::IOBufferWithSize>> outgoing;
   size_t outgoing_bytes = 0;
+  scoped_refptr<net::IOBufferWithSize> pending_write;
   scoped_refptr<net::DrainableIOBuffer> sending;
   bool send_pending = false;
   int send_error = 0;
-  int write_size = 0;
   bool closing = false;
-  // Read pump: socket reads run ahead into `queued`; a Rust read takes up to
+  // Read pump: socket reads run ahead into `queued`; a caller's read takes up to
   // `read_size` bytes of it in one callback, often several TLS records.
   scoped_refptr<net::IOBufferWithSize> pump_buffer;
   std::string queued;
@@ -91,14 +93,14 @@ struct Tunnel {
 
 class Runtime {
  public:
-  Runtime() : io_thread_("trojan_chromium") {
-    static const char* argv[] = {"trojan-rust"};
+  Runtime() : io_thread_("chromium_net_bridge") {
+    static const char* argv[] = {"chromium-net-bridge"};
     base::CommandLine::Init(1, argv);
     base::FeatureList::InitInstance(
         "PartitionConnectionsByNetworkIsolationKey,QuicUseReadMultiple,"
         "EnableUdpGro,IgnoreQuicCryptoConfigMemoryPressure", "");
     base::ThreadPoolInstance::CreateAndStartWithDefaultParams(
-        "trojan_chromium");
+        "chromium_net_bridge");
     url::AddStandardScheme("quic",
                            url::SCHEME_WITH_HOST_PORT_AND_USER_INFORMATION);
     running_ = io_thread_.StartWithOptions(
@@ -191,25 +193,26 @@ class Runtime {
       done.Complete(tunnel->send_error);
       return;
     }
-    const int size = buffer->size();
-    tunnel->outgoing_bytes += size;
-    tunnel->outgoing.push_back(std::move(buffer));
-    if (tunnel->outgoing_bytes <= kQueueLimit) {
-      done.Complete(size);
+    const size_t size = buffer->size();
+    if (tunnel->outgoing.empty() || tunnel->outgoing_bytes + size <= kQueueLimit) {
+      Accept(tunnel, std::move(buffer));
+      done.Complete(static_cast<int>(size));
     } else {
+      tunnel->pending_write = std::move(buffer);
       tunnel->write = done;
-      tunnel->write_size = size;
     }
     Send(id);
   }
 
-  // Like closing a socket: queued writes still go out (for up to kLingerLimit),
-  // everything else ends now.
+  // Like closing a socket: accepted writes still go out (for up to
+  // kLingerLimit); a write still waiting for room is dropped and reported
+  // ERR_ABORTED; everything else ends now.
   void Close(uint64_t id) {
     auto* tunnel = Find(id);
     if (!tunnel || tunnel->closing) {
       return;
     }
+    tunnel->pending_write.reset();
     tunnel->open.Complete(net::ERR_ABORTED);
     tunnel->read.Complete(net::ERR_ABORTED);
     tunnel->write.Complete(net::ERR_ABORTED);
@@ -335,20 +338,32 @@ class Runtime {
     }
   }
 
+  // Runs on the network thread. Nothing is kept unless everything succeeds, so
+  // a failed start can be retried with other arguments.
   bool Configure(std::string proxy, std::string rules) {
     base::DictValue settings;
     settings.Set("proxy", std::move(proxy));
     settings.Set("host-resolver-rules", std::move(rules));
-    if (!config_.Parse(settings) || config_.proxy_chains.size() != 1 ||
-        config_.proxy_chains.front().is_direct()) {
+    net::NaiveConfig config;
+    if (!config.Parse(settings) || config.proxy_chains.size() != 1 ||
+        config.proxy_chains.front().is_direct()) {
       return false;
     }
     auto* log = net::NetLog::Get();
-    cert_context_ = net::BuildCertURLRequestContext(log);
-    cert_fetcher_ = base::MakeRefCounted<net::CertNetFetcherURLRequest>();
-    cert_fetcher_->SetURLRequestContext(cert_context_.get());
-    context_ = net::BuildURLRequestContext(config_, cert_fetcher_, log);
-    return context_ != nullptr;
+    auto cert_context = net::BuildCertURLRequestContext(log);
+    auto cert_fetcher = base::MakeRefCounted<net::CertNetFetcherURLRequest>();
+    cert_fetcher->SetURLRequestContext(cert_context.get());
+    auto context = net::BuildURLRequestContext(config, cert_fetcher, log);
+    if (!context) {
+      // The fetcher refers to cert_context; detach it before both go away.
+      cert_fetcher->Shutdown();
+      return false;
+    }
+    config_ = std::move(config);
+    cert_context_ = std::move(cert_context);
+    cert_fetcher_ = std::move(cert_fetcher);
+    context_ = std::move(context);
+    return true;
   }
 
   Tunnel* Find(uint64_t id) {
@@ -386,14 +401,17 @@ class Runtime {
           tunnel->queued.size() - tunnel->queued_offset >= kQueueLimit) {
         return;
       }
-      tunnel->pump_buffer = base::MakeRefCounted<net::IOBufferWithSize>(kMaxChunk);
+      const size_t room =
+          kQueueLimit - (tunnel->queued.size() - tunnel->queued_offset);
+      const int chunk = static_cast<int>(std::min(kMaxChunk, room));
+      tunnel->pump_buffer = base::MakeRefCounted<net::IOBufferWithSize>(chunk);
       auto callback = base::BindOnce(&Runtime::Pumped, base::Unretained(this), id);
       const int result =
           tunnel->direct
-              ? tunnel->direct->Read(tunnel->pump_buffer.get(),
-                                     static_cast<int>(kMaxChunk), std::move(callback))
-              : tunnel->socket->Read(tunnel->pump_buffer.get(),
-                                     static_cast<int>(kMaxChunk), std::move(callback));
+              ? tunnel->direct->Read(tunnel->pump_buffer.get(), chunk,
+                                     std::move(callback))
+              : tunnel->socket->Read(tunnel->pump_buffer.get(), chunk,
+                                     std::move(callback));
       if (result == net::ERR_IO_PENDING) {
         tunnel->pumping = true;
         return;
@@ -406,6 +424,10 @@ class Runtime {
   void Pumped(uint64_t id, int result) {
     if (auto* tunnel = Find(id)) {
       tunnel->pumping = false;
+      if (tunnel->closing) {
+        tunnel->pump_buffer.reset();  // Nobody will read it.
+        return;
+      }
       Store(tunnel, result);
       Deliver(tunnel);
       Pump(id);
@@ -426,7 +448,7 @@ class Runtime {
     tunnel->pump_buffer.reset();
   }
 
-  // Complete a waiting Rust read with queued data, or the end of the stream.
+  // Complete a waiting read with queued data, or the end of the stream.
   static void Deliver(Tunnel* tunnel) {
     if (!tunnel->read.callback) {
       return;
@@ -434,7 +456,7 @@ class Runtime {
     const size_t available = tunnel->queued.size() - tunnel->queued_offset;
     if (available > 0) {
       const size_t size = std::min(available, tunnel->read_size);
-      // Rust copies the bytes before the callback returns.
+      // The caller copies the bytes before the callback returns.
       tunnel->read.Complete(static_cast<int>(size),
                             tunnel->queued.data() + tunnel->queued_offset);
       tunnel->queued_offset += size;
@@ -494,6 +516,7 @@ class Runtime {
       tunnel->sending.reset();
       tunnel->outgoing.clear();
       tunnel->outgoing_bytes = 0;
+      tunnel->pending_write.reset();
       tunnel->write.Complete(tunnel->send_error);
       return;
     }
@@ -503,9 +526,17 @@ class Runtime {
       tunnel->sending.reset();
       tunnel->outgoing.pop_front();
     }
-    if (tunnel->write.callback && tunnel->outgoing_bytes <= kQueueLimit) {
-      tunnel->write.Complete(tunnel->write_size);
+    if (tunnel->pending_write &&
+        tunnel->outgoing_bytes + tunnel->pending_write->size() <= kQueueLimit) {
+      const int size = tunnel->pending_write->size();
+      Accept(tunnel, std::move(tunnel->pending_write));
+      tunnel->write.Complete(size);
     }
+  }
+
+  static void Accept(Tunnel* tunnel, scoped_refptr<net::IOBufferWithSize> buffer) {
+    tunnel->outgoing_bytes += buffer->size();
+    tunnel->outgoing.push_back(std::move(buffer));
   }
 
   base::AtExitManager at_exit_;
@@ -523,25 +554,34 @@ std::atomic<uint64_t> next_id{1};
 
 }  // namespace
 
-#define TROJAN_EXPORT extern "C" TROJAN_NET_API
+#define CNB_EXPORT extern "C" CNB_API
 
-// 1: proxy tunnels (open/read/write/close). 2: adds trojan_net_open_tls.
-TROJAN_EXPORT uint32_t trojan_net_abi() {
-  return 2;
+CNB_EXPORT uint32_t cnb_abi() {
+  return CNB_ABI_VERSION;
 }
 
-TROJAN_EXPORT int trojan_net_start(const char* proxy, const char* rules) {
+CNB_EXPORT int cnb_start(const char* proxy, const char* rules) {
+  if (!proxy) {
+    return net::ERR_INVALID_ARGUMENT;
+  }
+  // Serialized: one configuration wins; a failed one leaves nothing behind.
+  static base::NoDestructor<std::mutex> lock;
+  std::lock_guard<std::mutex> guard(*lock);
   static base::NoDestructor<Runtime> instance;
-  if (runtime.load() || !instance->Start(proxy, rules)) {
+  if (runtime.load() || !instance->Start(proxy, rules ? rules : "")) {
     return net::ERR_FAILED;
   }
   runtime.store(instance.get());
   return net::OK;
 }
 
-TROJAN_EXPORT uint64_t trojan_net_open(const char* host, uint16_t port,
-                                      trojan_net_done fn, void* ctx) {
+CNB_EXPORT uint64_t cnb_open(const char* host, uint16_t port, cnb_done fn,
+                             void* ctx) {
   Completion done{fn, ctx};
+  if (!host || !port) {
+    done.Complete(net::ERR_INVALID_ARGUMENT);
+    return 0;
+  }
   auto* engine = runtime.load();
   const uint64_t id = next_id.fetch_add(1);
   if (!engine || !engine->Post(&Runtime::Open, id, std::string(host), port, done)) {
@@ -551,10 +591,13 @@ TROJAN_EXPORT uint64_t trojan_net_open(const char* host, uint16_t port,
   return id;
 }
 
-TROJAN_EXPORT uint64_t trojan_net_open_tls(const char* host, uint16_t port,
-                                          const char* sni, trojan_net_done fn,
-                                          void* ctx) {
+CNB_EXPORT uint64_t cnb_open_tls(const char* host, uint16_t port,
+                                 const char* sni, cnb_done fn, void* ctx) {
   Completion done{fn, ctx};
+  if (!host || !port) {
+    done.Complete(net::ERR_INVALID_ARGUMENT);
+    return 0;
+  }
   auto* engine = runtime.load();
   const uint64_t id = next_id.fetch_add(1);
   if (!engine || !engine->Post(&Runtime::OpenTls, id, std::string(host), port,
@@ -565,8 +608,7 @@ TROJAN_EXPORT uint64_t trojan_net_open_tls(const char* host, uint16_t port,
   return id;
 }
 
-TROJAN_EXPORT void trojan_net_read(uint64_t stream, size_t size,
-                                   trojan_net_done fn, void* ctx) {
+CNB_EXPORT void cnb_read(uint64_t stream, size_t size, cnb_done fn, void* ctx) {
   Completion done{fn, ctx};
   auto* engine = runtime.load();
   if (!engine || size == 0 || size > kMaxChunk ||
@@ -575,11 +617,11 @@ TROJAN_EXPORT void trojan_net_read(uint64_t stream, size_t size,
   }
 }
 
-TROJAN_EXPORT void trojan_net_write(uint64_t stream, const char* data,
-                                    size_t size, trojan_net_done fn, void* ctx) {
+CNB_EXPORT void cnb_write(uint64_t stream, const char* data, size_t size,
+                          cnb_done fn, void* ctx) {
   Completion done{fn, ctx};
   auto* engine = runtime.load();
-  if (!engine || size == 0 || size > kMaxChunk) {
+  if (!engine || !data || size == 0 || size > kMaxChunk) {
     done.Complete(net::ERR_INVALID_ARGUMENT);
     return;
   }
@@ -591,8 +633,36 @@ TROJAN_EXPORT void trojan_net_write(uint64_t stream, const char* data,
   }
 }
 
-TROJAN_EXPORT void trojan_net_close(uint64_t stream) {
+CNB_EXPORT void cnb_close(uint64_t stream) {
   if (auto* engine = runtime.load()) {
     engine->Post(&Runtime::Close, stream);
   }
+}
+
+// Earlier names, forwarding to the functions above.
+CNB_EXPORT uint32_t trojan_net_abi() {
+  return cnb_abi();
+}
+CNB_EXPORT int trojan_net_start(const char* proxy, const char* rules) {
+  return cnb_start(proxy, rules);
+}
+CNB_EXPORT uint64_t trojan_net_open(const char* host, uint16_t port,
+                                    trojan_net_done fn, void* ctx) {
+  return cnb_open(host, port, fn, ctx);
+}
+CNB_EXPORT uint64_t trojan_net_open_tls(const char* host, uint16_t port,
+                                        const char* sni, trojan_net_done fn,
+                                        void* ctx) {
+  return cnb_open_tls(host, port, sni, fn, ctx);
+}
+CNB_EXPORT void trojan_net_read(uint64_t stream, size_t size,
+                                trojan_net_done fn, void* ctx) {
+  cnb_read(stream, size, fn, ctx);
+}
+CNB_EXPORT void trojan_net_write(uint64_t stream, const char* data, size_t size,
+                                 trojan_net_done fn, void* ctx) {
+  cnb_write(stream, data, size, fn, ctx);
+}
+CNB_EXPORT void trojan_net_close(uint64_t stream) {
+  cnb_close(stream);
 }

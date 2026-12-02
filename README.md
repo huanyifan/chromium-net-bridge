@@ -10,13 +10,13 @@ A shared library exposing NaiveProxy's trimmed Chromium network stack: direct TL
 
 | 平台 | 文件 | 库 |
 |---|---|---|
-| Linux x64 | `…-linux-x64.tar.xz` | `libtrojan_chromium.so` |
-| Linux arm64 | `…-linux-arm64.tar.xz` | `libtrojan_chromium.so` |
-| macOS arm64 | `…-mac-arm64.tar.xz` | `libtrojan_chromium.dylib` |
-| macOS x64 | `…-mac-x64.tar.xz` | `libtrojan_chromium.dylib` |
-| Windows x64 | `…-win-x64.zip` | `trojan_chromium.dll` |
+| Linux x64 | `…-linux-x64.tar.xz` | `libchromium_net_bridge.so` |
+| Linux arm64 | `…-linux-arm64.tar.xz` | `libchromium_net_bridge.so` |
+| macOS arm64 | `…-mac-arm64.tar.xz` | `libchromium_net_bridge.dylib` |
+| macOS x64 | `…-mac-x64.tar.xz` | `libchromium_net_bridge.dylib` |
+| Windows x64 | `…-win-x64.zip` | `chromium_net_bridge.dll` |
 
-每个压缩包里有库文件、`bridge.h`、NaiveProxy 的 `LICENSE`、`BUILD-INFO`（平台、ABI、两边的提交和 Chromium 版本）和库的 SHA-256。
+每个压缩包里有库文件、`bridge.h`、NaiveProxy 的 `LICENSE`、`BUILD-INFO`（平台、ABI、两边的提交、Chromium 版本和最低系统要求）和库的 SHA-256。
 
 校验：
 
@@ -29,22 +29,29 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 ## 接口
 
-见 [`bridge/bridge.h`](bridge/bridge.h)。所有调用都是异步的，结果通过回调返回一次；负数是 Chromium 的 net 错误码。
+见 [`bridge/bridge.h`](bridge/bridge.h)。负数结果是 Chromium 的 net 错误码（`net/base/net_error_list.h`）。
 
-| ABI | 新增 |
+| ABI | 函数 |
 |---|---|
-| 1 | `trojan_net_start`、`trojan_net_open`（经代理的隧道）、`read`、`write`、`close` |
-| 2 | `trojan_net_open_tls`：用 Chrome 的 TLS 栈直连 `host:port`，按 `sni` 校验证书 |
+| 1 | `cnb_abi`、`cnb_start`、`cnb_open`（经代理的隧道）、`cnb_read`、`cnb_write`、`cnb_close` |
+| 2 | `cnb_open_tls`：用 Chrome 的 TLS 栈直连 `host:port`，按 `sni` 校验证书 |
 
-`trojan_net_abi()` 返回库的 ABI 版本，调用方应先检查。运行时是进程级的：`trojan_net_start` 只调用一次，Chromium 的线程在进程结束前一直存在。
+早期的 `trojan_net_*` 名称作为同一组函数的别名保留，两套名称共享同一个运行时。调用方应先用 `cnb_abi()` 检查版本。
+
+调用约定：
+
+- 每个带回调的调用恰好回调一次，可能在调用返回前，也可能在 Chromium 的网络线程上。回调里的 `data` 只在回调期间有效，需要自行复制。
+- 运行时是进程级的：`cnb_start` 最多成功一次，之后 Chromium 的线程一直运行到进程结束，库不能再卸载（不要 `dlclose` / `FreeLibrary`）。
+- 每个流同一时间只能有一个读和一个写。写回调报告 `size` 表示数据已进入发送队列；报错则这批数据不会发出。
+- `cnb_close` 立即返回，未完成的回调以 `ERR_ABORTED` 结束；已接受的数据仍会在 30 秒内尽量发完，与关闭套接字相同。
 
 ## 怎么构建的
 
-- [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，用 [`install_bridge.py`](bridge/install_bridge.py) 把 `naive` 可执行目标复制为动态库目标（同一套源文件、依赖和编译参数），再用 NaiveProxy 自己的 `get-clang.sh` 和 `build.sh` 编译。各平台的 runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，再到 Arm runner 上测试。
-- 每个库都在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查 ABI 和导出函数，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时连接失败。
+- [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，固定到标签对应的提交，用 [`install_bridge.py`](bridge/install_bridge.py) 把 `naive` 可执行目标复制为动态库目标 `chromium_net_bridge`（同一套源文件、依赖和编译参数，只编译这个库），再用 NaiveProxy 自己的 `get-clang.sh` 和 `build.sh` 编译。各平台的 runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，再到 Arm runner 上测试。
+- 每个库都在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查两套导出名称和 ABI、空参数与重复启动的处理，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时返回 `ERR_CERT_COMMON_NAME_INVALID`。
 - [`sync.yml`](.github/workflows/sync.yml)：每天检查 NaiveProxy 的最新正式版，还没有对应的发布就构建并发布。桥接代码有改动时，提高 [`BRIDGE_REVISION`](BRIDGE_REVISION) 即可在下一次同步时发布新修订。
 
-手动构建：Actions → Build → Run workflow，可指定 NaiveProxy 标签，勾选 publish 则发布。
+手动构建：Actions → Build → Run workflow，可指定 NaiveProxy 标签，勾选 publish 则发布（只在 main 分支上发布，已存在的版本不会覆盖）。
 
 ## 许可
 

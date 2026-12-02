@@ -1,46 +1,94 @@
-#ifndef TROJAN_CHROMIUM_BRIDGE_H_
-#define TROJAN_CHROMIUM_BRIDGE_H_
+#ifndef CHROMIUM_NET_BRIDGE_H_
+#define CHROMIUM_NET_BRIDGE_H_
 
 #include <stddef.h>
 #include <stdint.h>
 
+// Version of this interface, returned by cnb_abi().
+// 1: proxy tunnels (start/open/read/write/close).
+// 2: adds cnb_open_tls, a direct TLS connection with Chrome's TLS stack.
+#define CNB_ABI_VERSION 2
+
 // Exported from the shared library on every platform; Chromium builds with
 // hidden visibility by default.
 #if defined(_WIN32)
-#if defined(TROJAN_NET_IMPLEMENTATION)
-#define TROJAN_NET_API __declspec(dllexport)
+#if defined(CNB_IMPLEMENTATION)
+#define CNB_API __declspec(dllexport)
 #else
-#define TROJAN_NET_API __declspec(dllimport)
+#define CNB_API __declspec(dllimport)
 #endif
 #else
-#define TROJAN_NET_API __attribute__((visibility("default")))
+#define CNB_API __attribute__((visibility("default")))
 #endif
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-// Data is borrowed for the duration of the callback. Accepted operations call
-// back once, including when a tunnel is closed. Negative results are net errors.
-typedef void (*trojan_net_done)(void* context, int result, const char* data);
+// Contract for callers:
+//
+// - Every call that takes a callback calls it exactly once, possibly before the
+//   call returns and possibly on Chromium's network thread. Negative results
+//   are Chromium net errors (net/base/net_error_list.h).
+// - `data` passed to a callback is only valid during the callback; copy it.
+// - The runtime is process-wide. cnb_start succeeds at most once; Chromium's
+//   threads then run until the process exits, so the library must stay loaded
+//   (never dlclose/FreeLibrary it after a successful start).
+// - cnb_close returns at once; the stream is torn down on the network thread.
+//   Pending callbacks on it complete with ERR_ABORTED. Writes that were already
+//   accepted are still sent for up to 30 seconds, like closing a socket.
+typedef void (*cnb_done)(void* context, int result, const char* data);
 
-// The native runtime is process-wide. Configure once, before opening tunnels.
-TROJAN_NET_API uint32_t trojan_net_abi(void);
-TROJAN_NET_API int trojan_net_start(const char* proxy_url, const char* host_rules);
-TROJAN_NET_API uint64_t trojan_net_open(const char* host, uint16_t port, trojan_net_done done,
-                         void* context);
-// ABI 2: a TLS connection straight to host:port with Chrome's TLS stack,
-// verifying the certificate for `sni` (NULL: use host). Read, write and close
-// work the same as for proxy tunnels.
-TROJAN_NET_API uint64_t trojan_net_open_tls(const char* host, uint16_t port, const char* sni,
+// The interface version, CNB_ABI_VERSION of the library.
+CNB_API uint32_t cnb_abi(void);
+
+// Start the runtime with a NaiveProxy proxy URL (https://user:pass@host:port for
+// HTTP/2, quic://... for HTTP/3) and optional host resolver rules ("MAP host
+// ip"; NULL or "" for none). Returns 0, or a net error. Direct TLS streams do
+// not use the proxy, but a valid one is still required.
+CNB_API int cnb_start(const char* proxy_url, const char* host_rules);
+
+// A tunnel to host:port through the proxy. Returns the stream id (0 on
+// immediate failure); the callback reports 0 when it is open, or a net error.
+CNB_API uint64_t cnb_open(const char* host, uint16_t port, cnb_done done,
+                          void* context);
+
+// ABI 2: a TLS connection straight to host:port with Chrome's TLS stack and
+// Chrome's ALPN, verifying the certificate for `sni` (NULL: use host). Read,
+// write and close work the same as for proxy tunnels.
+CNB_API uint64_t cnb_open_tls(const char* host, uint16_t port, const char* sni,
+                              cnb_done done, void* context);
+
+// Read up to `size` bytes (1..65536). The callback gets the byte count and the
+// data, 0 at end of stream, or a net error. One read per stream at a time.
+CNB_API void cnb_read(uint64_t stream, size_t size, cnb_done done,
+                      void* context);
+
+// Queue `size` bytes (1..65536) for sending; the data is copied before the call
+// returns. The callback reports `size` once the bytes are accepted into the
+// stream's send queue (at once while it has room), or a net error, in which
+// case none of these bytes will be sent. One write per stream at a time.
+CNB_API void cnb_write(uint64_t stream, const char* data, size_t size,
+                       cnb_done done, void* context);
+
+CNB_API void cnb_close(uint64_t stream);
+
+// Earlier names of the same functions, kept for existing callers.
+typedef cnb_done trojan_net_done;
+CNB_API uint32_t trojan_net_abi(void);
+CNB_API int trojan_net_start(const char* proxy_url, const char* host_rules);
+CNB_API uint64_t trojan_net_open(const char* host, uint16_t port,
+                                 trojan_net_done done, void* context);
+CNB_API uint64_t trojan_net_open_tls(const char* host, uint16_t port,
+                                     const char* sni, trojan_net_done done,
+                                     void* context);
+CNB_API void trojan_net_read(uint64_t stream, size_t size,
                              trojan_net_done done, void* context);
-TROJAN_NET_API void trojan_net_read(uint64_t stream, size_t size, trojan_net_done done,
-                     void* context);
-TROJAN_NET_API void trojan_net_write(uint64_t stream, const char* data, size_t size,
-                      trojan_net_done done, void* context);
-TROJAN_NET_API void trojan_net_close(uint64_t stream);
+CNB_API void trojan_net_write(uint64_t stream, const char* data, size_t size,
+                              trojan_net_done done, void* context);
+CNB_API void trojan_net_close(uint64_t stream);
 
 #ifdef __cplusplus
 }
 #endif
-#endif
+#endif  // CHROMIUM_NET_BRIDGE_H_

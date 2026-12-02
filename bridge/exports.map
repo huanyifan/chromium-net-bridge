@@ -1,5 +1,12 @@
 {
   global:
+    cnb_abi;
+    cnb_start;
+    cnb_open;
+    cnb_open_tls;
+    cnb_read;
+    cnb_write;
+    cnb_close;
     trojan_net_abi;
     trojan_net_start;
     trojan_net_open;
