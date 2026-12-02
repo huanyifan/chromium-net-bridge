@@ -1,0 +1,232 @@
+name: Build
+
+# Builds the bridge library from a NaiveProxy release for every platform,
+# smoke-tests each one on a native runner, and (when publishing) attaches them
+# to a GitHub release named <naiveproxy tag>-b<BRIDGE_REVISION>.
+on:
+  workflow_dispatch:
+    inputs:
+      naiveproxy_tag:
+        description: NaiveProxy release tag (empty = latest stable)
+        type: string
+        required: false
+      publish:
+        description: Publish a GitHub release
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      naiveproxy_tag:
+        type: string
+        required: true
+      publish:
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths: [bridge/**, tests/**, BRIDGE_REVISION, .github/workflows/build.yml]
+  pull_request:
+    paths: [bridge/**, tests/**, BRIDGE_REVISION, .github/workflows/build.yml]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}-${{ inputs.naiveproxy_tag || 'latest' }}-${{ inputs.publish == true }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  resolve:
+    runs-on: ubuntu-24.04
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+      release: ${{ steps.resolve.outputs.release }}
+      abi: ${{ steps.resolve.outputs.abi }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - id: resolve
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUESTED_TAG: ${{ inputs.naiveproxy_tag }}
+        run: |
+          tag="$REQUESTED_TAG"
+          [[ -n "$tag" ]] || tag="$(gh api repos/klzgrad/naiveproxy/releases/latest --jq .tag_name)"
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$ ]]
+          revision="$(tr -d '\r\n' < BRIDGE_REVISION)"
+          [[ "$revision" =~ ^[0-9]+$ ]]
+          abi="$(grep -A1 'trojan_net_abi()' bridge/bridge.cc | grep -o 'return [0-9]*' | grep -o '[0-9]*')"
+          [[ "$abi" =~ ^[0-9]+$ ]]
+          printf 'tag=%s\nrelease=%s-b%s\nabi=%s\n' "$tag" "$tag" "$revision" "$abi" >> "$GITHUB_OUTPUT"
+          printf 'NaiveProxy `%s` → release `%s-b%s`, bridge ABI %s\n' "$tag" "$tag" "$revision" "$abi" >> "$GITHUB_STEP_SUMMARY"
+
+  build:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: linux-x64, os: ubuntu-22.04, cpu: x64, lib: libtrojan_chromium.so }
+          - { platform: linux-arm64, os: ubuntu-22.04, cpu: arm64, lib: libtrojan_chromium.so, cross: true }
+          - { platform: mac-arm64, os: macos-26, cpu: arm64, lib: libtrojan_chromium.dylib }
+          - { platform: mac-x64, os: macos-26-intel, cpu: x64, lib: libtrojan_chromium.dylib }
+          - { platform: win-x64, os: windows-2022, cpu: x64, lib: trojan_chromium.dll }
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 300
+    env:
+      EXTRA_FLAGS: target_cpu="${{ matrix.cpu }}"
+      TAG: ${{ needs.resolve.outputs.tag }}
+      BUNDLE: chromium-net-bridge-${{ needs.resolve.outputs.release }}-${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Fetch NaiveProxy ${{ needs.resolve.outputs.tag }}
+        id: upstream
+        run: |
+          git init -q upstream
+          git -C upstream fetch -q --depth=1 https://github.com/klzgrad/naiveproxy.git "refs/tags/$TAG"
+          git -C upstream checkout -q --detach FETCH_HEAD
+          printf 'commit=%s\nchromium=%s\n' "$(git -C upstream rev-parse HEAD)" \
+            "$(tr -d '\r\n' < upstream/CHROMIUM_VERSION)" >> "$GITHUB_OUTPUT"
+      - name: Add the bridge target
+        run: python bridge/install_bridge.py upstream/src
+
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        working-directory: upstream/src
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config ccache bubblewrap
+          rm -f build/linux/sysroot_scripts/keyring.gpg
+          GPG_TTY=/dev/null ./build/linux/sysroot_scripts/generate_keyring.sh
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja ccache
+          pip install setuptools
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          curl -sSLo ninja-win.zip https://github.com/ninja-build/ninja/releases/download/v1.10.2/ninja-win.zip
+          unzip -oq ninja-win.zip -d ~/bin
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Cache toolchain, PGO profiles and sysroot
+        uses: actions/cache@v6
+        with:
+          path: |
+            upstream/src/third_party/llvm-build/Release+Asserts/
+            upstream/src/gn/
+            upstream/src/chrome/build/pgo_profiles/
+            upstream/src/out/sysroot-build/
+          key: toolchain-${{ matrix.platform }}-${{ steps.upstream.outputs.chromium }}-v1
+      - name: Fetch toolchain
+        working-directory: upstream/src
+        run: ./get-clang.sh
+      - name: Build
+        working-directory: upstream/src
+        run: |
+          ./build.sh
+          ls -la out/Release/${{ matrix.lib }}
+
+      - name: Package
+        env:
+          COMMIT: ${{ steps.upstream.outputs.commit }}
+          CHROMIUM: ${{ steps.upstream.outputs.chromium }}
+          ABI: ${{ needs.resolve.outputs.abi }}
+        run: |
+          mkdir -p "dist/$BUNDLE"
+          cp "upstream/src/out/Release/${{ matrix.lib }}" upstream/LICENSE bridge/bridge.h "dist/$BUNDLE/"
+          {
+            printf 'Platform %s\n' "${{ matrix.platform }}"
+            printf 'Bridge ABI %s\n' "$ABI"
+            printf 'Bridge commit %s\n' "$GITHUB_SHA"
+            printf 'NaiveProxy %s\nNaiveProxy commit %s\nChromium %s\n' "$TAG" "$COMMIT" "$CHROMIUM"
+          } > "dist/$BUNDLE/BUILD-INFO"
+          cd "dist/$BUNDLE"
+          if command -v sha256sum >/dev/null; then sha256sum "${{ matrix.lib }}"; else shasum -a 256 "${{ matrix.lib }}"; fi > SHA256SUMS
+          cat BUILD-INFO SHA256SUMS
+          cd ..
+          if [[ "$RUNNER_OS" == Windows ]]; then 7z a -bd "$BUNDLE.zip" "$BUNDLE" >/dev/null; else tar cJf "$BUNDLE.tar.xz" "$BUNDLE"; fi
+      - name: Smoke test
+        if: ${{ !matrix.cross }}
+        run: python tests/smoke.py "dist/$BUNDLE/${{ matrix.lib }}"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.BUNDLE }}
+          path: dist/${{ env.BUNDLE }}.*
+          if-no-files-found: error
+
+  # Cross-compiled on x64; tested on a native Arm runner.
+  smoke-linux-arm64:
+    needs: [resolve, build]
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 10
+    env:
+      BUNDLE: chromium-net-bridge-${{ needs.resolve.outputs.release }}-linux-arm64
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ env.BUNDLE }}
+          path: dist
+      - run: |
+          tar xJf "dist/$BUNDLE.tar.xz" -C dist
+          (cd "dist/$BUNDLE" && sha256sum -c SHA256SUMS)
+          python3 tests/smoke.py "dist/$BUNDLE/libtrojan_chromium.so"
+
+  release:
+    if: inputs.publish == true
+    needs: [resolve, build, smoke-linux-arm64]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      RELEASE: ${{ needs.resolve.outputs.release }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      ABI: ${{ needs.resolve.outputs.abi }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: chromium-net-bridge-*
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: |
+          sha256sum chromium-net-bridge-* > SHA256SUMS
+          cat SHA256SUMS
+      - uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: dist/chromium-net-bridge-*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$RELEASE" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::release $RELEASE already exists; bump BRIDGE_REVISION to rebuild"
+            exit 1
+          fi
+          cat > notes.md <<EOF
+          Built from NaiveProxy [\`$TAG\`](https://github.com/klzgrad/naiveproxy/releases/tag/$TAG) and bridge commit \`$GITHUB_SHA\`. Bridge ABI $ABI.
+
+          Each archive holds the library, \`bridge.h\`, NaiveProxy's \`LICENSE\`, \`BUILD-INFO\` and the library's SHA-256.
+          Verify downloads with \`SHA256SUMS\`, and their origin with
+          \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`.
+          EOF
+          gh release create "$RELEASE" dist/* -R "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" --title "$RELEASE" --notes-file notes.md

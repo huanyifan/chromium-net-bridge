@@ -1,0 +1,11 @@
+{
+  global:
+    trojan_net_abi;
+    trojan_net_start;
+    trojan_net_open;
+    trojan_net_open_tls;
+    trojan_net_read;
+    trojan_net_write;
+    trojan_net_close;
+  local: *;
+};

@@ -1,0 +1,598 @@
+// Build inside the pinned NaiveProxy Chromium tree.
+#define TROJAN_NET_IMPLEMENTATION
+#include "net/tools/naive/trojan_bridge.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <deque>
+#include <map>
+#include <utility>
+
+#include "base/functional/bind.h"
+#include "base/no_destructor.h"
+#include "base/synchronization/waitable_event.h"
+#include "base/threading/thread.h"
+#include "base/time/time.h"
+#include "net/base/io_buffer.h"
+#include "net/base/load_flags.h"
+#include "net/base/net_errors.h"
+#include "net/base/host_port_pair.h"
+#include "net/base/network_anonymization_key.h"
+#include "net/dns/host_resolver.h"
+#include "net/http/http_network_session.h"
+#include "net/http/http_transaction_factory.h"
+#include "net/log/net_log_source.h"
+#include "net/proxy_resolution/proxy_info.h"
+#include "net/socket/client_socket_factory.h"
+#include "net/socket/ssl_client_socket.h"
+#include "net/socket/stream_socket.h"
+#include "net/ssl/ssl_config.h"
+
+#include "net/socket/client_socket_handle.h"
+#include "net/tools/naive/naive_padding_socket.h"
+
+// Reuse NaiveProxy's exact context setup for authentication, TLS and QUIC.
+// Its executable entry point and listeners are never invoked.
+#define main TrojanUnusedNaiveMain
+#include "net/tools/naive/naive_proxy_bin.cc"
+#undef main
+
+namespace {
+
+constexpr size_t kMaxChunk = 64 * 1024;
+// Data queued per tunnel in each direction: read ahead while Rust is busy, and
+// written behind it. Reads pause and Rust writes wait when it is full.
+constexpr size_t kQueueLimit = 256 * 1024;
+// A closed tunnel still sends what was queued, for at most this long.
+constexpr base::TimeDelta kLingerLimit = base::Seconds(30);
+
+struct Completion {
+  trojan_net_done callback = nullptr;
+  void* context = nullptr;
+
+  void Complete(int result, const char* data = nullptr) {
+    if (auto cb = std::exchange(callback, nullptr)) {
+      cb(context, result, data);
+    }
+  }
+};
+
+struct Tunnel {
+  // Proxy tunnels: padding wraps the socket held by handle and must be
+  // destroyed first (members are destroyed in reverse order).
+  net::ClientSocketHandle handle;
+  std::unique_ptr<net::NaivePaddingSocket> socket;
+  // Direct TLS connections: resolve, then TCP, then Chrome's TLS on top.
+  std::unique_ptr<net::HostResolver::ResolveHostRequest> resolve;
+  std::unique_ptr<net::StreamSocket> transport;
+  std::unique_ptr<net::StreamSocket> direct;
+  // Write queue: a Rust write completes once queued (or once there is room);
+  // Chromium sends the queue behind it, one buffer at a time.
+  std::deque<scoped_refptr<net::IOBufferWithSize>> outgoing;
+  size_t outgoing_bytes = 0;
+  scoped_refptr<net::DrainableIOBuffer> sending;
+  bool send_pending = false;
+  int send_error = 0;
+  int write_size = 0;
+  bool closing = false;
+  // Read pump: socket reads run ahead into `queued`; a Rust read takes up to
+  // `read_size` bytes of it in one callback, often several TLS records.
+  scoped_refptr<net::IOBufferWithSize> pump_buffer;
+  std::string queued;
+  size_t queued_offset = 0;
+  size_t read_size = 0;
+  bool pumping = false;
+  int pump_end = 1;  // 1: reading; 0: EOF; negative: net error.
+  Completion open;
+  Completion read;
+  Completion write;
+};
+
+class Runtime {
+ public:
+  Runtime() : io_thread_("trojan_chromium") {
+    static const char* argv[] = {"trojan-rust"};
+    base::CommandLine::Init(1, argv);
+    base::FeatureList::InitInstance(
+        "PartitionConnectionsByNetworkIsolationKey,QuicUseReadMultiple,"
+        "EnableUdpGro,IgnoreQuicCryptoConfigMemoryPressure", "");
+    base::ThreadPoolInstance::CreateAndStartWithDefaultParams(
+        "trojan_chromium");
+    url::AddStandardScheme("quic",
+                           url::SCHEME_WITH_HOST_PORT_AND_USER_INFORMATION);
+    running_ = io_thread_.StartWithOptions(
+        base::Thread::Options(base::MessagePumpType::IO, 0));
+  }
+
+  // All contexts and sockets are obtained and operated on the Chromium thread.
+  bool Start(std::string proxy, std::string rules) {
+    if (!running_) {
+      return false;
+    }
+    base::WaitableEvent ready;
+    bool configured = false;
+    if (!io_thread_.task_runner()->PostTask(
+            FROM_HERE,
+            base::BindOnce(
+                [](Runtime* self, std::string proxy, std::string rules,
+                   base::WaitableEvent* ready, bool* configured) {
+                  *configured = self->Configure(std::move(proxy), std::move(rules));
+                  ready->Signal();
+                },
+                base::Unretained(this), std::move(proxy), std::move(rules),
+                base::Unretained(&ready), base::Unretained(&configured)))) {
+      return false;
+    }
+    ready.Wait();
+    return configured;
+  }
+
+  template <typename Method, typename... Args>
+  bool Post(Method method, Args&&... args) {
+    return io_thread_.task_runner()->PostTask(
+        FROM_HERE, base::BindOnce(method, base::Unretained(this),
+                                  std::forward<Args>(args)...));
+  }
+
+  void Open(uint64_t id, std::string host, uint16_t port, Completion done) {
+    if (!context_ || !port) {
+      done.Complete(net::ERR_INVALID_ARGUMENT);
+      return;
+    }
+    GURL url("http://" + host + ":" + std::to_string(port));
+    url::SchemeHostPort endpoint(url);
+    if (!endpoint.IsValid() || endpoint.port() != port) {
+      done.Complete(net::ERR_ADDRESS_INVALID);
+      return;
+    }
+    auto tunnel = std::make_unique<Tunnel>();
+    tunnel->open = done;
+    auto* handle = &tunnel->handle;
+    tunnels_.emplace(id, std::move(tunnel));
+
+    auto* session = context_->http_transaction_factory()->GetSession();
+    net::ProxyInfo proxy;
+    proxy.UseProxyChain(config_.proxy_chains.front());
+    const int result = net::InitSocketHandleForHttpRequest(
+        std::move(endpoint), net::LOAD_IGNORE_LIMITS, net::MAXIMUM_PRIORITY,
+        session, proxy, {}, net::PRIVACY_MODE_DISABLED, {},
+        net::SecureDnsPolicy::kDisable, net::SocketTag(),
+        net::handles::kInvalidNetworkHandle, net::NetLogWithSource(), handle,
+        base::BindOnce(&Runtime::Opened, base::Unretained(this), id),
+        net::ClientSocketPool::ProxyAuthCallback());
+    if (result != net::ERR_IO_PENDING) {
+      Opened(id, result);
+    }
+  }
+
+  void Read(uint64_t id, size_t size, Completion done) {
+    auto* tunnel = Find(id);
+    if (!tunnel || tunnel->closing || !(tunnel->socket || tunnel->direct) ||
+        tunnel->read.callback) {
+      done.Complete(net::ERR_INVALID_ARGUMENT);
+      return;
+    }
+    tunnel->read = done;
+    tunnel->read_size = size;
+    Deliver(tunnel);
+    Pump(id);
+  }
+
+  void Write(uint64_t id, scoped_refptr<net::IOBufferWithSize> buffer,
+             Completion done) {
+    auto* tunnel = Find(id);
+    if (!tunnel || tunnel->closing || !(tunnel->socket || tunnel->direct) ||
+        tunnel->write.callback) {
+      done.Complete(net::ERR_INVALID_ARGUMENT);
+      return;
+    }
+    if (tunnel->send_error) {
+      done.Complete(tunnel->send_error);
+      return;
+    }
+    const int size = buffer->size();
+    tunnel->outgoing_bytes += size;
+    tunnel->outgoing.push_back(std::move(buffer));
+    if (tunnel->outgoing_bytes <= kQueueLimit) {
+      done.Complete(size);
+    } else {
+      tunnel->write = done;
+      tunnel->write_size = size;
+    }
+    Send(id);
+  }
+
+  // Like closing a socket: queued writes still go out (for up to kLingerLimit),
+  // everything else ends now.
+  void Close(uint64_t id) {
+    auto* tunnel = Find(id);
+    if (!tunnel || tunnel->closing) {
+      return;
+    }
+    tunnel->open.Complete(net::ERR_ABORTED);
+    tunnel->read.Complete(net::ERR_ABORTED);
+    tunnel->write.Complete(net::ERR_ABORTED);
+    if (!tunnel->outgoing.empty() && !tunnel->send_error &&
+        (tunnel->socket || tunnel->direct)) {
+      tunnel->closing = true;
+      io_thread_.task_runner()->PostDelayedTask(
+          FROM_HERE,
+          base::BindOnce(&Runtime::Destroy, base::Unretained(this), id),
+          kLingerLimit);
+      return;
+    }
+    Destroy(id);
+  }
+
+  void Destroy(uint64_t id) {
+    auto it = tunnels_.find(id);
+    if (it == tunnels_.end()) {
+      return;
+    }
+    auto tunnel = std::move(it->second);
+    tunnels_.erase(it);
+    tunnel->direct.reset();
+    tunnel->transport.reset();
+    tunnel->resolve.reset();
+    tunnel->socket.reset();
+    tunnel->handle.Reset();
+    tunnel->open.Complete(net::ERR_ABORTED);
+    tunnel->read.Complete(net::ERR_ABORTED);
+    tunnel->write.Complete(net::ERR_ABORTED);
+  }
+
+  // A TLS connection straight to host:port using Chrome's TLS stack and the
+  // same ALPN/ALPS settings Chrome uses for HTTPS, verifying `sni`.
+  void OpenTls(uint64_t id, std::string host, uint16_t port, std::string sni,
+               Completion done) {
+    if (!context_ || !port) {
+      done.Complete(net::ERR_INVALID_ARGUMENT);
+      return;
+    }
+    auto tunnel = std::make_unique<Tunnel>();
+    tunnel->open = done;
+    auto* raw = tunnel.get();
+    tunnels_.emplace(id, std::move(tunnel));
+    raw->resolve = Session()->host_resolver()->CreateRequest(
+        net::HostPortPair(host, port), net::NetworkAnonymizationKey(),
+        net::handles::kInvalidNetworkHandle, net::NetLogWithSource(),
+        std::nullopt);
+    // Copied, not moved: a synchronous result below still needs `sni`.
+    const int result = raw->resolve->Start(base::BindOnce(
+        &Runtime::Resolved, base::Unretained(this), id, sni, port));
+    if (result != net::ERR_IO_PENDING) {
+      Resolved(id, sni, port, result);
+    }
+  }
+
+ private:
+  net::HttpNetworkSession* Session() {
+    return context_->http_transaction_factory()->GetSession();
+  }
+
+  void Fail(uint64_t id, int result) {
+    if (auto* tunnel = Find(id)) {
+      tunnel->open.Complete(result);
+    }
+    Close(id);
+  }
+
+  void Resolved(uint64_t id, std::string sni, uint16_t port, int result) {
+    auto* tunnel = Find(id);
+    if (!tunnel) {
+      return;
+    }
+    if (result != net::OK) {
+      Fail(id, result);
+      return;
+    }
+    tunnel->transport =
+        net::ClientSocketFactory::GetDefaultFactory()->CreateTransportClientSocket(
+            tunnel->resolve->GetAddressResults(),
+            net::handles::kInvalidNetworkHandle, nullptr, nullptr,
+            net::NetLog::Get(), net::NetLogSource());
+    result = tunnel->transport->Connect(base::BindOnce(
+        &Runtime::TcpConnected, base::Unretained(this), id, sni, port));
+    if (result != net::ERR_IO_PENDING) {
+      TcpConnected(id, std::move(sni), port, result);
+    }
+  }
+
+  void TcpConnected(uint64_t id, std::string sni, uint16_t port, int result) {
+    auto* tunnel = Find(id);
+    if (!tunnel) {
+      return;
+    }
+    if (result != net::OK) {
+      Fail(id, result);
+      return;
+    }
+    auto* session = Session();
+    net::SSLConfig ssl_config;
+    ssl_config.alpn_protos = session->GetAlpnProtos();
+    ssl_config.application_settings = session->GetApplicationSettings();
+    ssl_config.privacy_mode = net::PRIVACY_MODE_DISABLED;
+    tunnel->direct =
+        net::ClientSocketFactory::GetDefaultFactory()->CreateSSLClientSocket(
+            session->ssl_client_context(), std::move(tunnel->transport),
+            net::HostPortPair(sni, port), ssl_config);
+    result = tunnel->direct->Connect(
+        base::BindOnce(&Runtime::TlsConnected, base::Unretained(this), id));
+    if (result != net::ERR_IO_PENDING) {
+      TlsConnected(id, result);
+    }
+  }
+
+  void TlsConnected(uint64_t id, int result) {
+    if (result != net::OK) {
+      Fail(id, result);
+      return;
+    }
+    if (auto* tunnel = Find(id)) {
+      tunnel->resolve.reset();
+      tunnel->open.Complete(net::OK);
+    }
+  }
+
+  bool Configure(std::string proxy, std::string rules) {
+    base::DictValue settings;
+    settings.Set("proxy", std::move(proxy));
+    settings.Set("host-resolver-rules", std::move(rules));
+    if (!config_.Parse(settings) || config_.proxy_chains.size() != 1 ||
+        config_.proxy_chains.front().is_direct()) {
+      return false;
+    }
+    auto* log = net::NetLog::Get();
+    cert_context_ = net::BuildCertURLRequestContext(log);
+    cert_fetcher_ = base::MakeRefCounted<net::CertNetFetcherURLRequest>();
+    cert_fetcher_->SetURLRequestContext(cert_context_.get());
+    context_ = net::BuildURLRequestContext(config_, cert_fetcher_, log);
+    return context_ != nullptr;
+  }
+
+  Tunnel* Find(uint64_t id) {
+    auto it = tunnels_.find(id);
+    return it == tunnels_.end() ? nullptr : it->second.get();
+  }
+
+  void Opened(uint64_t id, int result) {
+    auto* tunnel = Find(id);
+    if (!tunnel) {
+      return;
+    }
+    if (result == net::OK) {
+      auto* delegate =
+          static_cast<net::NaiveProxyDelegate*>(context_->proxy_delegate());
+      auto padding =
+          delegate->GetProxyChainPaddingType(config_.proxy_chains.front());
+      if (padding && tunnel->handle.socket()) {
+        tunnel->socket = std::make_unique<net::NaivePaddingSocket>(
+            tunnel->handle.socket(), *padding, net::kServer);
+      } else {
+        result = net::ERR_FAILED;
+      }
+    }
+    tunnel->open.Complete(result);
+    if (result != net::OK) {
+      Close(id);
+    }
+  }
+
+  // Keep one socket read in flight while the queue has room.
+  void Pump(uint64_t id) {
+    while (auto* tunnel = Find(id)) {
+      if (tunnel->closing || tunnel->pumping || tunnel->pump_end <= 0 ||
+          tunnel->queued.size() - tunnel->queued_offset >= kQueueLimit) {
+        return;
+      }
+      tunnel->pump_buffer = base::MakeRefCounted<net::IOBufferWithSize>(kMaxChunk);
+      auto callback = base::BindOnce(&Runtime::Pumped, base::Unretained(this), id);
+      const int result =
+          tunnel->direct
+              ? tunnel->direct->Read(tunnel->pump_buffer.get(),
+                                     static_cast<int>(kMaxChunk), std::move(callback))
+              : tunnel->socket->Read(tunnel->pump_buffer.get(),
+                                     static_cast<int>(kMaxChunk), std::move(callback));
+      if (result == net::ERR_IO_PENDING) {
+        tunnel->pumping = true;
+        return;
+      }
+      Store(tunnel, result);
+      Deliver(tunnel);
+    }
+  }
+
+  void Pumped(uint64_t id, int result) {
+    if (auto* tunnel = Find(id)) {
+      tunnel->pumping = false;
+      Store(tunnel, result);
+      Deliver(tunnel);
+      Pump(id);
+    }
+  }
+
+  static void Store(Tunnel* tunnel, int result) {
+    if (result > 0) {
+      if (tunnel->queued_offset > 0 &&
+          tunnel->queued_offset * 2 >= tunnel->queued.size()) {
+        tunnel->queued.erase(0, tunnel->queued_offset);
+        tunnel->queued_offset = 0;
+      }
+      tunnel->queued.append(tunnel->pump_buffer->data(), result);
+    } else {
+      tunnel->pump_end = result;
+    }
+    tunnel->pump_buffer.reset();
+  }
+
+  // Complete a waiting Rust read with queued data, or the end of the stream.
+  static void Deliver(Tunnel* tunnel) {
+    if (!tunnel->read.callback) {
+      return;
+    }
+    const size_t available = tunnel->queued.size() - tunnel->queued_offset;
+    if (available > 0) {
+      const size_t size = std::min(available, tunnel->read_size);
+      // Rust copies the bytes before the callback returns.
+      tunnel->read.Complete(static_cast<int>(size),
+                            tunnel->queued.data() + tunnel->queued_offset);
+      tunnel->queued_offset += size;
+      if (tunnel->queued_offset == tunnel->queued.size()) {
+        tunnel->queued.clear();
+        tunnel->queued_offset = 0;
+      }
+    } else if (tunnel->pump_end <= 0) {
+      tunnel->read.Complete(tunnel->pump_end);
+    }
+  }
+
+  // Send queued buffers, one socket write in flight at a time.
+  void Send(uint64_t id) {
+    while (auto* tunnel = Find(id)) {
+      if (tunnel->send_pending) {
+        return;
+      }
+      if (tunnel->outgoing.empty() || tunnel->send_error) {
+        if (tunnel->closing) {
+          Destroy(id);
+        }
+        return;
+      }
+      if (!tunnel->sending) {
+        auto& front = tunnel->outgoing.front();
+        tunnel->sending = base::MakeRefCounted<net::DrainableIOBuffer>(
+            front, static_cast<size_t>(front->size()));
+      }
+      auto callback = base::BindOnce(&Runtime::Sent, base::Unretained(this), id);
+      const int remaining = tunnel->sending->BytesRemaining();
+      const int result =
+          tunnel->direct
+              ? tunnel->direct->Write(tunnel->sending.get(), remaining,
+                                      std::move(callback), kTrafficAnnotation)
+              : tunnel->socket->Write(tunnel->sending.get(), remaining,
+                                      std::move(callback), kTrafficAnnotation);
+      if (result == net::ERR_IO_PENDING) {
+        tunnel->send_pending = true;
+        return;
+      }
+      Consumed(tunnel, result);
+    }
+  }
+
+  void Sent(uint64_t id, int result) {
+    if (auto* tunnel = Find(id)) {
+      tunnel->send_pending = false;
+      Consumed(tunnel, result);
+      Send(id);
+    }
+  }
+
+  static void Consumed(Tunnel* tunnel, int result) {
+    if (result <= 0) {
+      tunnel->send_error = result < 0 ? result : net::ERR_CONNECTION_CLOSED;
+      tunnel->sending.reset();
+      tunnel->outgoing.clear();
+      tunnel->outgoing_bytes = 0;
+      tunnel->write.Complete(tunnel->send_error);
+      return;
+    }
+    tunnel->sending->DidConsume(result);
+    tunnel->outgoing_bytes -= result;
+    if (tunnel->sending->BytesRemaining() == 0) {
+      tunnel->sending.reset();
+      tunnel->outgoing.pop_front();
+    }
+    if (tunnel->write.callback && tunnel->outgoing_bytes <= kQueueLimit) {
+      tunnel->write.Complete(tunnel->write_size);
+    }
+  }
+
+  base::AtExitManager at_exit_;
+  base::Thread io_thread_;
+  bool running_;
+  net::NaiveConfig config_;
+  std::unique_ptr<net::URLRequestContext> cert_context_;
+  scoped_refptr<net::CertNetFetcherURLRequest> cert_fetcher_;
+  std::unique_ptr<net::URLRequestContext> context_;
+  std::map<uint64_t, std::unique_ptr<Tunnel>> tunnels_;
+};
+
+std::atomic<Runtime*> runtime{nullptr};
+std::atomic<uint64_t> next_id{1};
+
+}  // namespace
+
+#define TROJAN_EXPORT extern "C" TROJAN_NET_API
+
+// 1: proxy tunnels (open/read/write/close). 2: adds trojan_net_open_tls.
+TROJAN_EXPORT uint32_t trojan_net_abi() {
+  return 2;
+}
+
+TROJAN_EXPORT int trojan_net_start(const char* proxy, const char* rules) {
+  static base::NoDestructor<Runtime> instance;
+  if (runtime.load() || !instance->Start(proxy, rules)) {
+    return net::ERR_FAILED;
+  }
+  runtime.store(instance.get());
+  return net::OK;
+}
+
+TROJAN_EXPORT uint64_t trojan_net_open(const char* host, uint16_t port,
+                                      trojan_net_done fn, void* ctx) {
+  Completion done{fn, ctx};
+  auto* engine = runtime.load();
+  const uint64_t id = next_id.fetch_add(1);
+  if (!engine || !engine->Post(&Runtime::Open, id, std::string(host), port, done)) {
+    done.Complete(net::ERR_FAILED);
+    return 0;
+  }
+  return id;
+}
+
+TROJAN_EXPORT uint64_t trojan_net_open_tls(const char* host, uint16_t port,
+                                          const char* sni, trojan_net_done fn,
+                                          void* ctx) {
+  Completion done{fn, ctx};
+  auto* engine = runtime.load();
+  const uint64_t id = next_id.fetch_add(1);
+  if (!engine || !engine->Post(&Runtime::OpenTls, id, std::string(host), port,
+                               std::string(sni ? sni : host), done)) {
+    done.Complete(net::ERR_FAILED);
+    return 0;
+  }
+  return id;
+}
+
+TROJAN_EXPORT void trojan_net_read(uint64_t stream, size_t size,
+                                   trojan_net_done fn, void* ctx) {
+  Completion done{fn, ctx};
+  auto* engine = runtime.load();
+  if (!engine || size == 0 || size > kMaxChunk ||
+      !engine->Post(&Runtime::Read, stream, size, done)) {
+    done.Complete(net::ERR_INVALID_ARGUMENT);
+  }
+}
+
+TROJAN_EXPORT void trojan_net_write(uint64_t stream, const char* data,
+                                    size_t size, trojan_net_done fn, void* ctx) {
+  Completion done{fn, ctx};
+  auto* engine = runtime.load();
+  if (!engine || size == 0 || size > kMaxChunk) {
+    done.Complete(net::ERR_INVALID_ARGUMENT);
+    return;
+  }
+  // The only copy of written data: straight into the buffer Chromium sends.
+  auto buffer = base::MakeRefCounted<net::IOBufferWithSize>(size);
+  std::memcpy(buffer->data(), data, size);
+  if (!engine->Post(&Runtime::Write, stream, std::move(buffer), done)) {
+    done.Complete(net::ERR_INVALID_ARGUMENT);
+  }
+}
+
+TROJAN_EXPORT void trojan_net_close(uint64_t stream) {
+  if (auto* engine = runtime.load()) {
+    engine->Post(&Runtime::Close, stream);
+  }
+}
