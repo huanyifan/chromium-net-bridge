@@ -31,9 +31,10 @@ on:
 permissions:
   contents: read
 
+# Publishing runs are serialized per tag; test builds run independently.
 concurrency:
-  group: build-${{ github.ref }}-${{ inputs.naiveproxy_tag || 'latest' }}-${{ inputs.publish == true }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ inputs.publish == true && format('publish-{0}', inputs.naiveproxy_tag || 'latest') || format('build-{0}', github.run_id) }}
+  cancel-in-progress: false
 
 defaults:
   run:
@@ -87,9 +88,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
+      # The runner's own Python: NaiveProxy's scripts rely on its packages (requests).
       - name: Fetch NaiveProxy ${{ needs.resolve.outputs.tag }}
         id: upstream
         run: |
@@ -99,7 +98,9 @@ jobs:
           printf 'commit=%s\nchromium=%s\n' "$(git -C upstream rev-parse HEAD)" \
             "$(tr -d '\r\n' < upstream/CHROMIUM_VERSION)" >> "$GITHUB_OUTPUT"
       - name: Add the bridge target
-        run: python bridge/install_bridge.py upstream/src
+        run: |
+          py=python3; [[ "$RUNNER_OS" == Windows ]] && py=python
+          "$py" bridge/install_bridge.py upstream/src
 
       - name: Install build tools (Linux)
         if: runner.os == 'Linux'
@@ -160,7 +161,9 @@ jobs:
           if [[ "$RUNNER_OS" == Windows ]]; then 7z a -bd "$BUNDLE.zip" "$BUNDLE" >/dev/null; else tar cJf "$BUNDLE.tar.xz" "$BUNDLE"; fi
       - name: Smoke test
         if: ${{ !matrix.cross }}
-        run: python tests/smoke.py "dist/$BUNDLE/${{ matrix.lib }}"
+        run: |
+          py=python3; [[ "$RUNNER_OS" == Windows ]] && py=python
+          "$py" tests/smoke.py "dist/$BUNDLE/${{ matrix.lib }}"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.BUNDLE }}
