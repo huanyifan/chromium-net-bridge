@@ -1,8 +1,7 @@
-"""Add the bridge library target to a fresh NaiveProxy source checkout.
+"""Add the bridge library targets to a fresh NaiveProxy source checkout.
 
-The library is built from a copy of the GN target of the `naive` executable, so
-it gets exactly the network stack, flags and dependencies NaiveProxy ships
-with. Only the library is built; the executable is not linked.
+The two libraries share the sources and dependencies of the upstream naive
+target. A small executable verifies that the static archive can be linked.
 
 Every edit is checked against the upstream text first (each must match exactly
 the expected number of times); nothing is written unless all of them do.
@@ -20,6 +19,7 @@ FILES = (
     ("bridge.h", "cnb_bridge.h"),
     ("exports.map", EXPORTS_MAP),
 )
+EXPORTS_DEF = "cnb_bridge_exports.def"
 EXPECTED_EXPORTS = 14
 
 
@@ -70,6 +70,8 @@ def install(source):
     contents = {dest: (HERE / src).read_bytes() for src, dest in FILES}
     # Mach-O: ld64 takes the C names with their leading underscore.
     contents[EXPORTS_LIST] = "".join(f"_{s}\n" for s in symbols).encode()
+    contents[EXPORTS_DEF] = ("EXPORTS\n" + "\n".join(symbols) + "\n").encode()
+    contents["cnb_static_smoke.c"] = (HERE.parent / "tests/static_smoke.c").read_bytes()
     if not tools.is_dir():
         raise ValueError(f"{tools} not found")
     for dest in contents:
@@ -85,18 +87,36 @@ def install(source):
     start = existing.index(header)
     end = existing.index("\n}", start) + 2
     target = edit(existing[start:end], (
-        ('executable("naive")', f'shared_library("{TARGET}")', 1),
+        ('executable("naive")', f'source_set("{TARGET}_objects")', 1),
         ('"tools/naive/naive_proxy_bin.cc"', '"tools/naive/cnb_bridge.cc"', 1),
         # An executable's manifest; a DLL has none.
         ('    "//build/win:default_exe_manifest",\n', "", 1),
         ("ldflags", "ldflags", 0),
         ("inputs", "inputs", 0),
     ), "BUILD.gn naive target")
-    if not target.endswith("\n}"):
-        raise ValueError("BUILD.gn: naive target does not end with a closing brace")
-    # Export nothing but the bridge API: a version script for ELF, an exported
-    # symbols list for Mach-O. PE exports just what CNB_API marks dllexport.
-    target = target[:-2] + f'''
+    target += f'''
+
+static_library("{TARGET}_static") {{
+  output_dir = root_out_dir
+  complete_static_lib = true
+  configs -= [ "//build/config/compiler:thin_archive" ]
+  # Include the C++ runtime that Chromium normally adds only at the final link.
+  deps = [ ":{TARGET}_objects", "//build/config:executable_deps" ]
+}}
+
+executable("cnb_static_smoke") {{
+  no_default_deps = true
+  sources = [ "tools/naive/cnb_static_smoke.c" ]
+  defines = [ "CNB_STATIC" ]
+  deps = [ ":{TARGET}_static" ]
+}}
+
+shared_library("{TARGET}") {{
+  deps = [ ":{TARGET}_objects" ]
+  if (is_win) {{
+    inputs = [ "tools/naive/{EXPORTS_DEF}" ]
+    ldflags = [ "/DEF:" + rebase_path("tools/naive/{EXPORTS_DEF}", root_build_dir) ]
+  }}
   if (is_linux || is_chromeos || is_android) {{
     inputs = [ "tools/naive/{EXPORTS_MAP}" ]
     ldflags = [
@@ -114,7 +134,13 @@ def install(source):
 }}
 '''
     new_script = edit(script.read_text(), (
-        ('ninja -C "$out" naive\n', f'ninja -C "$out" {TARGET}\n', 1),
+        ('ninja -C "$out" naive\n', f'ninja -C "$out" {TARGET} cnb_static_smoke\n'
+         # gn reports errors on stdout: show them instead of hiding them in the file.
+         # MSYS2_ARG_CONV_EXCL: Git Bash on Windows would turn //net:... into /net:...
+         'if ! MSYS2_ARG_CONV_EXCL=\'*\' ./gn/out/gn desc "$out" //net:cnb_static_smoke --format=json > "$out/STATIC-LINK.json"; then\n'
+         '  cat "$out/STATIC-LINK.json" >&2\n'
+         '  exit 1\n'
+         'fi\n', 1),
     ), "build.sh")
 
     for dest, data in contents.items():
