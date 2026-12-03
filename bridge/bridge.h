@@ -9,11 +9,11 @@
 // 2: adds cnb_open_tls, a direct TLS connection with Chrome's TLS stack.
 #define CNB_ABI_VERSION 2
 
-// Exported from the shared library on every platform; Chromium builds with
-// hidden visibility by default.
+// Define CNB_STATIC when linking the archive. The DLL uses a .def export list
+// so the same Windows object files can also be used by static callers.
 #if defined(_WIN32)
-#if defined(CNB_IMPLEMENTATION)
-#define CNB_API __declspec(dllexport)
+#if defined(CNB_STATIC) || defined(CNB_IMPLEMENTATION)
+#define CNB_API
 #else
 #define CNB_API __declspec(dllimport)
 #endif

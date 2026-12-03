@@ -127,7 +127,13 @@ jobs:
         with:
           name: ${{ env.BUNDLE }}
           path: dist
+      - uses: actions/download-artifact@v8
+        with:
+          name: static-smoke-linux-arm64
+          path: dist
       - run: |
+          tar xzf dist/static-smoke.tar.gz -C dist
+          dist/cnb_static_smoke
           tar xJf "dist/$BUNDLE.tar.xz" -C dist
           lib="dist/$BUNDLE/libchromium_net_bridge.so"
           (cd "dist/$BUNDLE" && sha256sum -c SHA256SUMS)
@@ -180,7 +186,7 @@ jobs:
           cat > notes.md <<EOF
           Built from NaiveProxy [\`$TAG\`](https://github.com/klzgrad/naiveproxy/releases/tag/$TAG) and bridge commit \`$GITHUB_SHA\`. Bridge ABI $ABI.
 
-          Each archive holds the library, \`bridge.h\`, NaiveProxy's \`LICENSE\`, \`BUILD-INFO\` (platform, minimum OS, commits) and the library's SHA-256.
+          Each platform has a shared library archive and a separate \`-static\` archive. Each holds its library, \`bridge.h\`, NaiveProxy's \`LICENSE\`, \`BUILD-INFO\` (platform, minimum OS, commits) and the library's SHA-256.
           Verify downloads with \`SHA256SUMS\`, and their origin with
           \`gh attestation verify <file> -R $GITHUB_REPOSITORY\`.
           EOF

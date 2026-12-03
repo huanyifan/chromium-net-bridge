@@ -1,22 +1,24 @@
 # chromium-net-bridge
 
-把 [NaiveProxy](https://github.com/klzgrad/naiveproxy) 裁剪后的 Chromium 网络栈编译成一个动态库，供其他程序在进程内调用：用 Chrome 的 TLS 栈直连任意 `host:port`，或经 NaiveProxy 兼容的 HTTP/2 / HTTP/3 代理建立隧道。
+把 [NaiveProxy](https://github.com/klzgrad/naiveproxy) 裁剪后的 Chromium 网络栈同时编译成动态库和静态库，供其他程序在进程内调用：用 Chrome 的 TLS 栈直连任意 `host:port`，或经 NaiveProxy 兼容的 HTTP/2 / HTTP/3 代理建立隧道。
 
-A shared library exposing NaiveProxy's trimmed Chromium network stack: direct TLS connections with Chrome's TLS stack, and tunnels through NaiveProxy-compatible HTTP/2 and HTTP/3 proxies.
+Shared and static libraries exposing NaiveProxy's trimmed Chromium network stack: direct TLS connections with Chrome's TLS stack, and tunnels through NaiveProxy-compatible HTTP/2 and HTTP/3 proxies.
 
 ## 下载
 
 [Releases](../../releases) 里每个版本对应一个 NaiveProxy 正式版，命名为 `<NaiveProxy 标签>-b<桥接修订号>`，例如 `v154.0.8037.49-5-b1`。
 
-| 平台 | 文件 | 库 |
-|---|---|---|
-| Linux x64 | `…-linux-x64.tar.xz` | `libchromium_net_bridge.so` |
-| Linux arm64 | `…-linux-arm64.tar.xz` | `libchromium_net_bridge.so` |
-| macOS arm64 | `…-mac-arm64.tar.xz` | `libchromium_net_bridge.dylib` |
-| macOS x64 | `…-mac-x64.tar.xz` | `libchromium_net_bridge.dylib` |
-| Windows x64 | `…-win-x64.zip` | `chromium_net_bridge.dll` |
+每个平台分别提供动态包和静态包。动态包沿用原文件名，静态包在平台名后加 `-static`，例如 `…-linux-x64-static.tar.xz`。较早版本只提供动态包。
 
-每个压缩包里有库文件、`bridge.h`、NaiveProxy 的 `LICENSE`、`BUILD-INFO`（平台、ABI、两边的提交、Chromium 版本和最低系统要求）和库的 SHA-256。
+| 平台 | 动态包中的库 | 静态包中的库 |
+|---|---|---|
+| Linux x64 / arm64（`.tar.xz`） | `libchromium_net_bridge.so` | `libchromium_net_bridge_static.a` |
+| macOS x64 / arm64（`.tar.xz`） | `libchromium_net_bridge.dylib` | `libchromium_net_bridge_static.a` |
+| Windows x64（`.zip`） | `chromium_net_bridge.dll` | `chromium_net_bridge_static.lib` |
+
+每个压缩包里有对应的库、`bridge.h`、NaiveProxy 的 `LICENSE`、`BUILD-INFO`（平台、ABI、两边的提交和 Chromium 版本）和库的 SHA-256。
+
+使用静态库时，在调用方包含 `bridge.h` 前定义 `CNB_STATIC`，并在最终链接时传入静态库的完整路径。链接成功后，部署程序时无需携带 bridge 动态库。系统库和框架仍由目标平台提供。静态包的 `BUILD-INFO` 记录 Chromium Clang 版本。`STATIC-LINK.json` 记录测试程序的 GN 配置，包括该平台的依赖库、框架和链接参数。上游的发布配置会使用 ThinLTO，最终链接需要能读取对应 LLVM 位码的链接器。文件中相对于构建目录的工具链和 SDK 路径需按本机安装位置调整。
 
 校验：
 
@@ -48,9 +50,10 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 ## 怎么构建的
 
-- [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，固定到标签对应的提交，用 [`install_bridge.py`](bridge/install_bridge.py) 把 `naive` 可执行目标复制为动态库目标 `chromium_net_bridge`（同一套源文件、依赖和编译参数，只编译这个库；每处改动都先校验与上游文本精确匹配），再用 NaiveProxy 自己的 `get-clang.sh` 和 `build.sh` 编译。各平台的步骤在 [`build-platform.yml`](.github/workflows/build-platform.yml)，runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，构建完即到 Arm runner 上测试，不等其他平台。编译对象用 ccache（Linux、macOS）/ sccache（Windows）缓存：PR 只恢复，main 上成功的构建才保存。
-- 导出符号只有 [`exports.map`](bridge/exports.map) 里的 14 个（ELF 用 version script，Mach-O 用 exported symbols list），打包时用 [`tests/check_exports.py`](tests/check_exports.py) 校验。
-- 每个库都在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查两套导出名称和 ABI（与 `bridge.h` 一致）、非法 `host` 的拒绝、启动失败后重试与并发启动只成功一次，经本地 HTTP 代理建立隧道并核对 CONNECT 目标与数据往返，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时返回 `ERR_CERT_COMMON_NAME_INVALID`。
+- [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，固定到标签对应的提交，用 [`install_bridge.py`](bridge/install_bridge.py) 从 `naive` 可执行目标提取两种库共用的 GN `source_set`。一次 Ninja 构建复用这些编译对象，链接动态库并归档完整静态库，使用 NaiveProxy 自己的工具链和构建参数。各平台的步骤在 [`build-platform.yml`](.github/workflows/build-platform.yml)，runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，构建完即到 Arm runner 上测试，不等其他平台。编译对象用 ccache（Linux、macOS）/ sccache（Windows）缓存：PR 只恢复，main 上成功的构建才保存。
+- 动态库的桥接接口导出符号有 [`exports.map`](bridge/exports.map) 里的 14 个（ELF 用 version script，Mach-O 用 exported symbols list，Windows 用 .def），打包时用 [`tests/check_exports.py`](tests/check_exports.py) 校验。
+- 静态库由一个 C 程序直接链接，并在对应架构上独立启动，检查两套 ABI 名称和网络栈初始化。
+- 动态库在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查两套导出名称和 ABI（与 `bridge.h` 一致）、非法 `host` 的拒绝、启动失败后重试与并发启动只成功一次，经本地 HTTP 代理建立隧道并核对 CONNECT 目标与数据往返，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时返回 `ERR_CERT_COMMON_NAME_INVALID`。
 - [`sync.yml`](.github/workflows/sync.yml)：每天检查 NaiveProxy 的最新正式版，还没有对应的发布就构建并发布。桥接代码有改动时，提高 [`BRIDGE_REVISION`](BRIDGE_REVISION) 即可在下一次同步时发布新修订。
 
 手动构建：Actions → Build → Run workflow，可指定 NaiveProxy 标签，勾选 publish 则发布（只在 main 分支上发布，已存在的版本不会覆盖）。

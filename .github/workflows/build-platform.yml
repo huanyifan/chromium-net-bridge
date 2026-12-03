@@ -56,6 +56,7 @@ jobs:
       # Not LIB or PLATFORM: on Windows LIB is MSVC's library search path (and
       # the toolchain setup in build.sh rejects it), Platform its target.
       CNB_LIB: ${{ inputs.lib }}
+      CNB_STATIC_LIB: ${{ inputs.platform == 'win-x64' && 'chromium_net_bridge_static.lib' || 'libchromium_net_bridge_static.a' }}
       BUNDLE: chromium-net-bridge-${{ inputs.release }}-${{ inputs.platform }}
       # Object caches, as NaiveProxy's build.sh uses them: ccache on Linux and
       # macOS (Linux host tools in src/.host_tool_cache), sccache on Windows.
@@ -199,7 +200,9 @@ jobs:
         working-directory: upstream/src
         run: |
           ./build.sh
-          ls -la "out/Release/$CNB_LIB"
+          ls -lh "out/Release/$CNB_LIB" "out/Release/$CNB_STATIC_LIB"
+          # Thin archives refer back to the runner's object files.
+          test "$(head -c 7 "out/Release/$CNB_STATIC_LIB")" = '!<arch>'
       # Statistics, then trim each cache to its limit before it can be saved.
       - name: Object cache statistics
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
@@ -278,28 +281,59 @@ jobs:
               python tests/check_exports.py "$lib"
               ;;
           esac
-          {
+          provenance() {
             printf 'Platform %s\n' "$CNB_PLATFORM"
-            printf 'Requires %s\n' "$requires"
-            printf '%s\n' "${info[@]}"
             printf 'Bridge ABI %s\n' "$ABI"
             printf 'Bridge commit %s\n' "$GITHUB_SHA"
             printf 'NaiveProxy %s\nNaiveProxy commit %s\nChromium %s\n' "$TAG" "$COMMIT" "$CHROMIUM"
+          }
+          {
+            provenance
+            printf 'Requires %s\n' "$requires"
+            printf '%s\n' "${info[@]}"
           } > "dist/$BUNDLE/BUILD-INFO"
-          cd "dist/$BUNDLE"
-          if command -v sha256sum >/dev/null; then sha256sum "$CNB_LIB"; else shasum -a 256 "$CNB_LIB"; fi > SHA256SUMS
-          cat BUILD-INFO SHA256SUMS
-          cd ..
-          if [[ "$RUNNER_OS" == Windows ]]; then 7z a -bd "$BUNDLE.zip" "$BUNDLE" >/dev/null; else tar cJf "$BUNDLE.tar.xz" "$BUNDLE"; fi
+          mkdir -p "dist/$BUNDLE-static"
+          cp "upstream/src/out/Release/$CNB_STATIC_LIB" upstream/src/out/Release/STATIC-LINK.json \
+            upstream/LICENSE bridge/bridge.h "dist/$BUNDLE-static/"
+          {
+            provenance
+            printf 'Chromium Clang %s\n' "$(cat upstream/src/third_party/llvm-build/Release+Asserts/cr_build_revision)"
+          } > "dist/$BUNDLE-static/BUILD-INFO"
+          cd dist
+          package() {
+            local bundle="$1" library="$2"
+            (
+              cd "$bundle"
+              if command -v sha256sum >/dev/null; then sha256sum "$library"; else shasum -a 256 "$library"; fi > SHA256SUMS
+              cat BUILD-INFO SHA256SUMS
+            )
+            if [[ "$RUNNER_OS" == Windows ]]; then 7z a -bd "$bundle.zip" "$bundle" >/dev/null; else tar cJf "$bundle.tar.xz" "$bundle"; fi
+          }
+          package "$BUNDLE" "$CNB_LIB"
+          package "$BUNDLE-static" "$CNB_STATIC_LIB"
       - name: Smoke test
         if: ${{ !inputs.cross }}
         run: |
           py=python3; [[ "$RUNNER_OS" == Windows ]] && py=python
           "$py" tests/smoke.py "dist/$BUNDLE/$CNB_LIB"
+          exe=cnb_static_smoke; [[ "$RUNNER_OS" == Windows ]] && exe+=.exe
+          cp "upstream/src/out/Release/$exe" "$RUNNER_TEMP/$exe"
+          (cd "$RUNNER_TEMP" && "./$exe")
+      - name: Pack static smoke executable for native Arm testing
+        if: inputs.cross
+        run: tar czf static-smoke.tar.gz -C upstream/src/out/Release cnb_static_smoke
+      - uses: actions/upload-artifact@v7
+        if: inputs.cross
+        with:
+          name: static-smoke-${{ inputs.platform }}
+          path: static-smoke.tar.gz
+          if-no-files-found: error
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.BUNDLE }}
-          path: dist/${{ env.BUNDLE }}.*
+          path: |
+            dist/${{ env.BUNDLE }}.*
+            dist/${{ env.BUNDLE }}-static.*
           if-no-files-found: error
 
       - name: Save object cache
