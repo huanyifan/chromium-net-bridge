@@ -136,7 +136,8 @@ shared_library("{TARGET}") {{
     new_script = edit(script.read_text(), (
         ('ninja -C "$out" naive\n', f'ninja -C "$out" {TARGET} cnb_static_smoke\n'
          # gn reports errors on stdout: show them instead of hiding them in the file.
-         'if ! ./gn/out/gn desc "$out" //net:cnb_static_smoke --format=json > "$out/STATIC-LINK.json"; then\n'
+         # MSYS2_ARG_CONV_EXCL: Git Bash on Windows would turn //net:... into /net:...
+         'if ! MSYS2_ARG_CONV_EXCL=\'*\' ./gn/out/gn desc "$out" //net:cnb_static_smoke --format=json > "$out/STATIC-LINK.json"; then\n'
          '  cat "$out/STATIC-LINK.json" >&2\n'
          '  exit 1\n'
          'fi\n', 1),
