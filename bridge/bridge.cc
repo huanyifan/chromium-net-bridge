@@ -7,23 +7,30 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <string>
+#include <string_view>
 #include <utility>
 
 #include "base/functional/bind.h"
 #include "base/no_destructor.h"
+#include "base/strings/strcat.h"
 #include "base/synchronization/lock.h"
 #include "base/synchronization/waitable_event.h"
 #include "base/threading/thread.h"
 #include "base/time/time.h"
+#include "build/build_config.h"
 #include "net/base/io_buffer.h"
+#include "net/base/ip_address.h"
 #include "net/base/load_flags.h"
 #include "net/base/net_errors.h"
 #include "net/base/host_port_pair.h"
 #include "net/base/network_anonymization_key.h"
+#include "net/base/url_util.h"
 #include "net/dns/host_resolver.h"
 #include "net/http/http_network_session.h"
 #include "net/http/http_transaction_factory.h"
 #include "net/log/net_log_source.h"
+#include "net/net_buildflags.h"
 #include "net/proxy_resolution/proxy_info.h"
 #include "net/socket/client_socket_factory.h"
 #include "net/socket/ssl_client_socket.h"
@@ -32,6 +39,8 @@
 
 #include "net/socket/client_socket_handle.h"
 #include "net/tools/naive/naive_padding_socket.h"
+#include "url/scheme_host_port.h"
+#include "url/url_canon.h"
 
 // Reuse NaiveProxy's exact context setup for authentication, TLS and QUIC.
 // Its executable entry point and listeners are never invoked.
@@ -47,6 +56,105 @@ constexpr size_t kMaxChunk = 64 * 1024;
 constexpr size_t kQueueLimit = 256 * 1024;
 // A closed tunnel still sends what was queued, for at most this long.
 constexpr base::TimeDelta kLingerLimit = base::Seconds(30);
+// Bytes cnb_write has copied that the network thread has not taken in yet, over
+// all streams. The per-stream queue limit only applies once a write reaches the
+// network thread; this bounds the copies posted to it before that. A write past
+// it fails at once with ERR_INSUFFICIENT_RESOURCES, without copying.
+constexpr size_t kInFlightLimit = 16 * 1024 * 1024;
+
+std::atomic<size_t> in_flight_bytes{0};
+
+// A reserved share of kInFlightLimit, given back exactly once: when the network
+// thread takes the write in, or when the task carrying it is destroyed without
+// running (the post failed, or the thread is gone).
+class InFlightBytes {
+ public:
+  // An empty reservation if `size` more bytes do not fit.
+  static InFlightBytes Reserve(size_t size) {
+    size_t current = in_flight_bytes.load(std::memory_order_relaxed);
+    do {
+      if (size > kInFlightLimit - current) {
+        return InFlightBytes();
+      }
+    } while (!in_flight_bytes.compare_exchange_weak(
+        current, current + size, std::memory_order_relaxed));
+    return InFlightBytes(size);
+  }
+
+  InFlightBytes() = default;
+  InFlightBytes(InFlightBytes&& other) noexcept
+      : size_(std::exchange(other.size_, 0)) {}
+  InFlightBytes& operator=(InFlightBytes&& other) noexcept {
+    if (this != &other) {
+      Release();
+      size_ = std::exchange(other.size_, 0);
+    }
+    return *this;
+  }
+  ~InFlightBytes() { Release(); }
+
+  explicit operator bool() const { return size_ != 0; }
+
+  void Release() {
+    if (const size_t size = std::exchange(size_, 0)) {
+      in_flight_bytes.fetch_sub(size, std::memory_order_relaxed);
+    }
+  }
+
+ private:
+  explicit InFlightBytes(size_t size) : size_(size) {}
+  size_t size_ = 0;
+};
+
+// The caller's `host` as a canonical URL host, canonicalized the way
+// NaiveConnection canonicalizes its destinations (CanonicalizeHost on the
+// host's URL form): a domain name, an IPv4 address, or an IPv6 address with or
+// without brackets ("::1", "[::1]"). Returns "" for anything else, such as a
+// host with user info, a port, a path, a query, a fragment or whitespace, so
+// none of it can reach the URL the endpoint is built from.
+std::string CanonicalHost(std::string_view host) {
+  std::string_view literal = host;
+  const bool bracketed =
+      literal.size() >= 2 && literal.front() == '[' && literal.back() == ']';
+  if (bracketed) {
+    literal = literal.substr(1, literal.size() - 2);
+  }
+  const bool ipv6 = literal.find(':') != std::string_view::npos;
+  if (bracketed && !ipv6) {
+    return std::string();  // Only IPv6 addresses go in brackets.
+  }
+  if (ipv6) {
+    // An IPv6 literal and nothing else: no port, zone or other suffix.
+    const auto address = net::IPAddress::FromIPLiteral(literal);
+    if (!address || !address->IsIPv6()) {
+      return std::string();
+    }
+  } else if (literal.empty() ||
+             std::any_of(literal.begin(), literal.end(), [](char c) {
+               const auto byte = static_cast<unsigned char>(c);
+               return byte <= 0x20 || byte == 0x7f ||
+                      std::strchr("@/\\?#%[]", c) != nullptr;
+             })) {
+    return std::string();
+  }
+  url::CanonHostInfo info;
+  std::string canonical = net::CanonicalizeHost(
+      ipv6 ? base::StrCat({"[", literal, "]"}) : std::string(literal), &info);
+  if (canonical.empty() || info.family == url::CanonHostInfo::BROKEN ||
+      (info.family == url::CanonHostInfo::IPV6) != ipv6) {
+    return std::string();
+  }
+  return canonical;
+}
+
+// A canonical URL host as HostPortPair and the host resolver take it: IPv6
+// addresses without brackets.
+std::string HostForPair(std::string_view canonical) {
+  if (canonical.size() >= 2 && canonical.front() == '[') {
+    canonical = canonical.substr(1, canonical.size() - 2);
+  }
+  return std::string(canonical);
+}
 
 struct Completion {
   cnb_done callback = nullptr;
@@ -137,14 +245,16 @@ class Runtime {
                                   std::forward<Args>(args)...));
   }
 
+  // `host` comes from CanonicalHost(), so like NaiveConnection the endpoint is
+  // built from its parts and never parsed out of a URL string.
   void Open(uint64_t id, std::string host, uint16_t port, Completion done) {
     if (!context_ || !port) {
       done.Complete(net::ERR_INVALID_ARGUMENT);
       return;
     }
-    GURL url("http://" + host + ":" + std::to_string(port));
-    url::SchemeHostPort endpoint(url);
-    if (!endpoint.IsValid() || endpoint.port() != port) {
+    url::SchemeHostPort endpoint("http", std::move(host), port,
+                                 url::SchemeHostPort::ALREADY_CANONICALIZED);
+    if (!endpoint.IsValid()) {
       done.Complete(net::ERR_ADDRESS_INVALID);
       return;
     }
@@ -182,7 +292,9 @@ class Runtime {
   }
 
   void Write(uint64_t id, scoped_refptr<net::IOBufferWithSize> buffer,
-             Completion done) {
+             InFlightBytes in_flight, Completion done) {
+    // Taken in: from here the stream's own queue limit bounds the buffer.
+    in_flight.Release();
     auto* tunnel = Find(id);
     if (!tunnel || tunnel->closing || !(tunnel->socket || tunnel->direct) ||
         tunnel->write.callback) {
@@ -238,7 +350,13 @@ class Runtime {
     tunnel->direct.reset();
     tunnel->transport.reset();
     tunnel->resolve.reset();
-    tunnel->socket.reset();
+    tunnel->socket.reset();  // Disconnects the tunnel it wraps.
+    // A tunnel connection must never go back to the socket pool as idle for
+    // the next cnb_open to the same host:port, also when opening failed after
+    // it connected (before it was wrapped). NaiveConnection disconnects too.
+    if (auto* connection = tunnel->handle.socket()) {
+      connection->Disconnect();
+    }
     tunnel->handle.Reset();
     tunnel->open.Complete(net::ERR_ABORTED);
     tunnel->read.Complete(net::ERR_ABORTED);
@@ -246,7 +364,8 @@ class Runtime {
   }
 
   // A TLS connection straight to host:port using Chrome's TLS stack and the
-  // same ALPN/ALPS settings Chrome uses for HTTPS, verifying `sni`.
+  // same ALPN/ALPS settings Chrome uses for HTTPS, verifying `sni`. `host` is
+  // canonical (CanonicalHost), without brackets around IPv6 addresses.
   void OpenTls(uint64_t id, std::string host, uint16_t port, std::string sni,
                Completion done) {
     if (!context_ || !port) {
@@ -351,12 +470,22 @@ class Runtime {
     }
     auto* log = net::NetLog::Get();
     auto cert_context = net::BuildCertURLRequestContext(log);
-    auto cert_fetcher = base::MakeRefCounted<net::CertNetFetcherURLRequest>();
+    // Same conditions as naive_proxy_bin.cc: only verifiers that use a network
+    // fetcher get one. Elsewhere (the system verifier on Mac without the
+    // Chrome Root Store) it would be dropped, and a fetcher destroyed without
+    // Shutdown() hits a DCHECK.
+    scoped_refptr<net::CertNetFetcherURLRequest> cert_fetcher;
+#if BUILDFLAG(CHROME_ROOT_STORE_SUPPORTED) || BUILDFLAG(IS_FUCHSIA) || \
+    BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+    cert_fetcher = base::MakeRefCounted<net::CertNetFetcherURLRequest>();
     cert_fetcher->SetURLRequestContext(cert_context.get());
+#endif
     auto context = net::BuildURLRequestContext(config, cert_fetcher, log);
     if (!context) {
       // The fetcher refers to cert_context; detach it before both go away.
-      cert_fetcher->Shutdown();
+      if (cert_fetcher) {
+        cert_fetcher->Shutdown();
+      }
       return false;
     }
     config_ = std::move(config);
@@ -578,13 +707,15 @@ CNB_EXPORT int cnb_start(const char* proxy, const char* rules) {
 CNB_EXPORT uint64_t cnb_open(const char* host, uint16_t port, cnb_done fn,
                              void* ctx) {
   Completion done{fn, ctx};
-  if (!host || !port) {
+  std::string canonical = host ? CanonicalHost(host) : std::string();
+  if (canonical.empty() || !port) {
     done.Complete(net::ERR_INVALID_ARGUMENT);
     return 0;
   }
   auto* engine = runtime.load();
   const uint64_t id = next_id.fetch_add(1);
-  if (!engine || !engine->Post(&Runtime::Open, id, std::string(host), port, done)) {
+  if (!engine ||
+      !engine->Post(&Runtime::Open, id, std::move(canonical), port, done)) {
     done.Complete(net::ERR_FAILED);
     return 0;
   }
@@ -594,14 +725,17 @@ CNB_EXPORT uint64_t cnb_open(const char* host, uint16_t port, cnb_done fn,
 CNB_EXPORT uint64_t cnb_open_tls(const char* host, uint16_t port,
                                  const char* sni, cnb_done fn, void* ctx) {
   Completion done{fn, ctx};
-  if (!host || !port) {
+  const std::string canonical = host ? CanonicalHost(host) : std::string();
+  if (canonical.empty() || !port) {
     done.Complete(net::ERR_INVALID_ARGUMENT);
     return 0;
   }
+  std::string target = HostForPair(canonical);
+  std::string name = sni ? std::string(sni) : target;
   auto* engine = runtime.load();
   const uint64_t id = next_id.fetch_add(1);
-  if (!engine || !engine->Post(&Runtime::OpenTls, id, std::string(host), port,
-                               std::string(sni ? sni : host), done)) {
+  if (!engine || !engine->Post(&Runtime::OpenTls, id, std::move(target), port,
+                               std::move(name), done)) {
     done.Complete(net::ERR_FAILED);
     return 0;
   }
@@ -625,10 +759,20 @@ CNB_EXPORT void cnb_write(uint64_t stream, const char* data, size_t size,
     done.Complete(net::ERR_INVALID_ARGUMENT);
     return;
   }
+  // Reserve before copying, so copies waiting for the network thread stay
+  // bounded however fast callers write.
+  auto in_flight = InFlightBytes::Reserve(size);
+  if (!in_flight) {
+    done.Complete(net::ERR_INSUFFICIENT_RESOURCES);
+    return;
+  }
   // The only copy of written data: straight into the buffer Chromium sends.
   auto buffer = base::MakeRefCounted<net::IOBufferWithSize>(size);
   std::memcpy(buffer->data(), data, size);
-  if (!engine->Post(&Runtime::Write, stream, std::move(buffer), done)) {
+  // A failed post destroys the task with its copy of `done` uncalled and gives
+  // the reservation back; the callback runs here instead.
+  if (!engine->Post(&Runtime::Write, stream, std::move(buffer),
+                    std::move(in_flight), done)) {
     done.Complete(net::ERR_INVALID_ARGUMENT);
   }
 }

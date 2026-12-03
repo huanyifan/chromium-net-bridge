@@ -1,0 +1,315 @@
+name: Build platform
+
+# One platform of build.yml: build the bridge library from the pinned NaiveProxy
+# commit, check and package it, and smoke-test it when the runner can load it.
+# A separate workflow so build.yml can run Linux arm64 (cross-compiled, tested
+# on an Arm runner) as its own job, and its test waits for nothing else.
+on:
+  workflow_call:
+    inputs:
+      platform:
+        type: string
+        required: true
+      os:
+        type: string
+        required: true
+      cpu:
+        type: string
+        required: true
+      lib:
+        type: string
+        required: true
+      cross:
+        description: Cross-compiled; smoke-tested by the caller on a native runner
+        type: boolean
+        default: false
+      tag:
+        type: string
+        required: true
+      commit:
+        type: string
+        required: true
+      release:
+        type: string
+        required: true
+      abi:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: ${{ inputs.platform }}
+    runs-on: ${{ inputs.os }}
+    timeout-minutes: 300
+    env:
+      EXTRA_FLAGS: target_cpu="${{ inputs.cpu }}"
+      TAG: ${{ inputs.tag }}
+      COMMIT: ${{ inputs.commit }}
+      CNB_PLATFORM: ${{ inputs.platform }}
+      # Not LIB or PLATFORM: on Windows LIB is MSVC's library search path (and
+      # the toolchain setup in build.sh rejects it), Platform its target.
+      CNB_LIB: ${{ inputs.lib }}
+      BUNDLE: chromium-net-bridge-${{ inputs.release }}-${{ inputs.platform }}
+      # Object caches, as NaiveProxy's build.sh uses them: ccache on Linux and
+      # macOS (Linux host tools in src/.host_tool_cache), sccache on Windows.
+      # Sized for GitHub's 10 GB per repository: per platform and Chromium
+      # version about 250 MB of objects (+100 MB of Linux host tools) next to
+      # about 250 MB of toolchain, with two Chromium versions cached at a time.
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 250M
+      HOST_TOOL_CACHE_MAXSIZE: 100M
+      SCCACHE_CACHE_SIZE: 250M
+      SCCACHE_IDLE_TIMEOUT: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Fetch NaiveProxy ${{ inputs.tag }}
+        id: upstream
+        run: |
+          git init -q upstream
+          git -C upstream fetch -q --depth=1 https://github.com/klzgrad/naiveproxy.git "refs/tags/$TAG"
+          test "$(git -C upstream rev-parse 'FETCH_HEAD^{commit}')" = "$COMMIT"
+          git -C upstream checkout -q --detach "$COMMIT"
+          printf 'chromium=%s\n' "$(tr -d '\r\n' < upstream/CHROMIUM_VERSION)" >> "$GITHUB_OUTPUT"
+      - name: Add the bridge target
+        run: |
+          py=python3; [[ "$RUNNER_OS" == Windows ]] && py=python
+          "$py" bridge/install_bridge.py upstream/src
+
+      # Linux and Windows use the runner's own Python: NaiveProxy's scripts rely
+      # on its packages (requests).
+      - name: Install build tools (Linux)
+        if: runner.os == 'Linux'
+        working-directory: upstream/src
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ninja-build pkg-config ccache bubblewrap
+          rm -f build/linux/sysroot_scripts/keyring.gpg
+          GPG_TTY=/dev/null ./build/linux/sysroot_scripts/generate_keyring.sh
+      # Homebrew's Python is externally managed; give the build its own.
+      - name: Install build tools (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          brew install ninja ccache
+          python3 -m venv "$RUNNER_TEMP/cnb-python"
+          "$RUNNER_TEMP/cnb-python/bin/python" -m pip install --quiet requests setuptools
+          echo "$RUNNER_TEMP/cnb-python/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/cnb-python/bin/python" --version
+      - name: Install build tools (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          curl --fail --location --retry 3 --silent --show-error --output ninja-win.zip \
+            https://github.com/ninja-build/ninja/releases/download/v1.10.2/ninja-win.zip
+          unzip -oq ninja-win.zip -d ~/bin
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Cache toolchain, PGO profiles and sysroot
+        uses: actions/cache@v6
+        with:
+          path: |
+            upstream/src/third_party/llvm-build/Release+Asserts/
+            upstream/src/gn/
+            upstream/src/chrome/build/pgo_profiles/
+            upstream/src/out/sysroot-build/
+          key: toolchain-${{ inputs.platform }}-${{ steps.upstream.outputs.chromium }}-v2
+      # Pull requests only restore; main saves after a fully successful job
+      # (last step), once per Chromium version.
+      - name: Restore object cache
+        id: objects
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .ccache
+            .sccache
+            upstream/src/.host_tool_cache
+          key: objects-${{ inputs.platform }}-${{ steps.upstream.outputs.chromium }}-v1
+          restore-keys: |
+            objects-${{ inputs.platform }}-
+      - name: Fetch toolchain
+        working-directory: upstream/src
+        run: ./get-clang.sh
+      # Linking a dylib (unlike NaiveProxy's executable) runs llvm-otool and
+      # llvm-nm to write its .TOC; NaiveProxy's Clang package has neither.
+      - name: Add dylib tools (macOS)
+        if: runner.os == 'macOS'
+        working-directory: upstream/src/third_party/llvm-build/Release+Asserts
+        run: |
+          revision="$(cat cr_build_revision)"
+          platform=Mac; [[ "$(uname -m)" == arm64 ]] && platform=Mac_arm64
+          if [[ ! -x bin/llvm-otool ]]; then
+            curl --fail --location --retry 3 --silent --show-error \
+              "https://commondatastorage.googleapis.com/chromium-browser-clang/$platform/llvmobjdump-$revision.tar.xz" \
+              | tar xJf - || echo "no llvmobjdump package for $revision"
+          fi
+          for tool in otool nm; do
+            if [[ ! -x "bin/llvm-$tool" ]]; then
+              printf '#!/bin/sh\nexec xcrun llvm-%s "$@"\n' "$tool" > "bin/llvm-$tool"
+              chmod +x "bin/llvm-$tool"
+              echo "bin/llvm-$tool: using Xcode's"
+            fi
+          done
+          bin/llvm-otool --version | head -2
+          bin/llvm-nm --version | head -2
+      - name: Check build tools (Windows)
+        if: runner.os == 'Windows'
+        working-directory: upstream/src
+        run: |
+          ninja --version
+          third_party/llvm-build/Release+Asserts/bin/clang-cl.exe --version
+          kits="/c/Program Files (x86)/Windows Kits/10"
+          sdk="$(printf '%s\n' "$kits"/Include/10.* | sed 's|.*/||' | sort -V | tail -1)"
+          test -f "$kits/Include/$sdk/um/windows.h"
+          test -d "$kits/Lib/$sdk/um/x64"
+          echo "Windows SDK $sdk (newest installed) in $kits"
+
+      # build.sh wraps the compiler in ccache (Linux, macOS) when it is on PATH,
+      # or in ~/.cargo/bin/sccache (Windows; preinstalled on the runner image).
+      - name: Prepare object cache
+        id: prepare
+        run: |
+          mkdir -p .ccache .sccache upstream/src/.host_tool_cache
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sccache="$HOME/.cargo/bin/sccache.exe"
+            if [[ ! -x "$sccache" ]]; then
+              echo "::warning::no $sccache; building without an object cache"
+              exit 0
+            fi
+            # A Windows program: it needs a Windows path.
+            SCCACHE_DIR="$(cygpath -w "$GITHUB_WORKSPACE/.sccache")"
+            export SCCACHE_DIR
+            echo "SCCACHE_DIR=$SCCACHE_DIR" >> "$GITHUB_ENV"
+            "$sccache" --version
+            "$sccache" --start-server
+            "$sccache" --zero-stats
+          else
+            ccache --version | head -1
+            ccache --zero-stats
+            ccache --show-stats
+          fi
+          du -sh .ccache .sccache upstream/src/.host_tool_cache
+      - name: Build
+        working-directory: upstream/src
+        run: |
+          ./build.sh
+          ls -la "out/Release/$CNB_LIB"
+      # Statistics, then trim each cache to its limit before it can be saved.
+      - name: Object cache statistics
+        if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
+        run: |
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            sccache="$HOME/.cargo/bin/sccache.exe"
+            if [[ -x "$sccache" ]]; then
+              "$sccache" --show-stats
+              # Writes out the cache and ends the server before it is saved.
+              "$sccache" --stop-server
+            fi
+          else
+            ccache --show-stats
+            ccache --cleanup
+            if [[ -n "$(ls -A upstream/src/.host_tool_cache)" ]]; then
+              export CCACHE_DIR="$PWD/upstream/src/.host_tool_cache" CCACHE_MAXSIZE="$HOST_TOOL_CACHE_MAXSIZE"
+              echo "Host tools ($CCACHE_DIR, max $CCACHE_MAXSIZE):"
+              ccache --show-stats
+              ccache --cleanup
+            fi
+          fi
+          du -sh .ccache .sccache upstream/src/.host_tool_cache
+
+      - name: Package
+        env:
+          CHROMIUM: ${{ steps.upstream.outputs.chromium }}
+          ABI: ${{ inputs.abi }}
+        run: |
+          mkdir -p "dist/$BUNDLE"
+          cp "upstream/src/out/Release/$CNB_LIB" upstream/LICENSE bridge/bridge.h "dist/$BUNDLE/"
+          lib="dist/$BUNDLE/$CNB_LIB"
+          info=()
+          case "$RUNNER_OS" in
+            Linux)
+              file "$lib"
+              case "$CNB_PLATFORM" in
+                linux-x64) machine='X86-64' ;;
+                linux-arm64) machine='AArch64' ;;
+                *) echo "::error::unknown platform $CNB_PLATFORM"; exit 1 ;;
+              esac
+              if ! readelf -h "$lib" | grep -E "Machine:.*$machine"; then
+                echo "::error::$CNB_LIB is not an $machine library"
+                exit 1
+              fi
+              readelf -d "$lib" | grep NEEDED
+              needed="$(readelf -d "$lib" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p' | paste -sd' ' -)"
+              glibc="$(readelf -W --dyn-syms "$lib" | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | paste -sd' ' -)"
+              [[ -n "$needed" && -n "$glibc" ]]
+              requires="glibc ${glibc##* }"
+              info+=("Needs $needed" "GLIBC versions $glibc")
+              python3 tests/check_exports.py "$lib"
+              ;;
+            macOS)
+              file "$lib"
+              otool -L "$lib"
+              build="$(vtool -show-build "$lib")"
+              echo "$build"
+              minos="$(awk '$1 == "minos" {print $2; exit}' <<<"$build")"
+              sdk="$(awk '$1 == "sdk" {print $2; exit}' <<<"$build")"
+              [[ -n "$minos" && -n "$sdk" ]]
+              id="$(otool -D "$lib" | tail -n +2)"
+              needed="$(otool -L "$lib" | tail -n +2 | awk '{print $1}' | { grep -vxF "$id" || true; } | paste -sd' ' -)"
+              requires="macOS $minos"
+              info+=("macOS SDK $sdk (Xcode SDK $(xcrun --show-sdk-version))" "Needs $needed")
+              # Only the bridge API: the exported symbols list hides the rest.
+              python3 tests/check_exports.py --exact "$lib"
+              ;;
+            Windows)
+              # Read from the PE tables by check_exports.py: NaiveProxy's
+              # Windows toolchain has no llvm-readobj.
+              needed="$(python tests/check_exports.py --imports "$lib" | tr -d '\r' | sort -fu | paste -sd' ' -)"
+              [[ -n "$needed" ]]
+              echo "Imports: $needed"
+              requires="Windows x64"
+              info+=("Needs $needed")
+              python tests/check_exports.py "$lib"
+              ;;
+          esac
+          {
+            printf 'Platform %s\n' "$CNB_PLATFORM"
+            printf 'Requires %s\n' "$requires"
+            printf '%s\n' "${info[@]}"
+            printf 'Bridge ABI %s\n' "$ABI"
+            printf 'Bridge commit %s\n' "$GITHUB_SHA"
+            printf 'NaiveProxy %s\nNaiveProxy commit %s\nChromium %s\n' "$TAG" "$COMMIT" "$CHROMIUM"
+          } > "dist/$BUNDLE/BUILD-INFO"
+          cd "dist/$BUNDLE"
+          if command -v sha256sum >/dev/null; then sha256sum "$CNB_LIB"; else shasum -a 256 "$CNB_LIB"; fi > SHA256SUMS
+          cat BUILD-INFO SHA256SUMS
+          cd ..
+          if [[ "$RUNNER_OS" == Windows ]]; then 7z a -bd "$BUNDLE.zip" "$BUNDLE" >/dev/null; else tar cJf "$BUNDLE.tar.xz" "$BUNDLE"; fi
+      - name: Smoke test
+        if: ${{ !inputs.cross }}
+        run: |
+          py=python3; [[ "$RUNNER_OS" == Windows ]] && py=python
+          "$py" tests/smoke.py "dist/$BUNDLE/$CNB_LIB"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ env.BUNDLE }}
+          path: dist/${{ env.BUNDLE }}.*
+          if-no-files-found: error
+
+      - name: Save object cache
+        if: >-
+          github.ref == 'refs/heads/main' && github.event_name != 'pull_request' &&
+          steps.objects.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .ccache
+            .sccache
+            upstream/src/.host_tool_cache
+          key: ${{ steps.objects.outputs.cache-primary-key }}

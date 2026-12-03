@@ -50,12 +50,16 @@ CNB_API int cnb_start(const char* proxy_url, const char* host_rules);
 
 // A tunnel to host:port through the proxy. Returns the stream id (0 on
 // immediate failure); the callback reports 0 when it is open, or a net error.
+// `host` is a host name, an IPv4 address or an IPv6 address with or without
+// brackets ("::1" or "[::1]"); anything else, such as user info, a port, a
+// path, a query or a fragment, fails at once with ERR_INVALID_ARGUMENT.
 CNB_API uint64_t cnb_open(const char* host, uint16_t port, cnb_done done,
                           void* context);
 
 // ABI 2: a TLS connection straight to host:port with Chrome's TLS stack and
-// Chrome's ALPN, verifying the certificate for `sni` (NULL: use host). Read,
-// write and close work the same as for proxy tunnels.
+// Chrome's ALPN, verifying the certificate for `sni` (NULL: use host). `host`
+// is checked like cnb_open's. Read, write and close work the same as for proxy
+// tunnels.
 CNB_API uint64_t cnb_open_tls(const char* host, uint16_t port, const char* sni,
                               cnb_done done, void* context);
 
@@ -68,6 +72,9 @@ CNB_API void cnb_read(uint64_t stream, size_t size, cnb_done done,
 // returns. The callback reports `size` once the bytes are accepted into the
 // stream's send queue (at once while it has room), or a net error, in which
 // case none of these bytes will be sent. One write per stream at a time.
+// Writes copied but not yet taken in by the network thread are capped at 16 MiB
+// over all streams; past that a write fails at once with
+// ERR_INSUFFICIENT_RESOURCES and may be retried later.
 CNB_API void cnb_write(uint64_t stream, const char* data, size_t size,
                        cnb_done done, void* context);
 

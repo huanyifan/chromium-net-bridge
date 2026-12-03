@@ -42,13 +42,15 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 - 每个带回调的调用恰好回调一次，可能在调用返回前，也可能在 Chromium 的网络线程上。回调里的 `data` 只在回调期间有效，需要自行复制。
 - 运行时是进程级的：`cnb_start` 最多成功一次，之后 Chromium 的线程一直运行到进程结束，库不能再卸载（不要 `dlclose` / `FreeLibrary`）。
-- 每个流同一时间只能有一个读和一个写。写回调报告 `size` 表示数据已进入发送队列；报错则这批数据不会发出。
+- 每个流同一时间只能有一个读和一个写。写回调报告 `size` 表示数据已进入发送队列；报错则这批数据不会发出。已复制但网络线程尚未接收的写入数据全局上限 16 MiB，超出时立即以 `ERR_INSUFFICIENT_RESOURCES` 失败。
+- `host` 只接受域名、IPv4 或 IPv6（带不带方括号均可）；含用户信息、端口、路径、查询、片段或空白的一律以 `ERR_INVALID_ARGUMENT` 立即失败。
 - `cnb_close` 立即返回，未完成的回调以 `ERR_ABORTED` 结束；已接受的数据仍会在 30 秒内尽量发完，与关闭套接字相同。
 
 ## 怎么构建的
 
-- [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，固定到标签对应的提交，用 [`install_bridge.py`](bridge/install_bridge.py) 把 `naive` 可执行目标复制为动态库目标 `chromium_net_bridge`（同一套源文件、依赖和编译参数，只编译这个库），再用 NaiveProxy 自己的 `get-clang.sh` 和 `build.sh` 编译。各平台的 runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，再到 Arm runner 上测试。
-- 每个库都在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查两套导出名称和 ABI、空参数与重复启动的处理，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时返回 `ERR_CERT_COMMON_NAME_INVALID`。
+- [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，固定到标签对应的提交，用 [`install_bridge.py`](bridge/install_bridge.py) 把 `naive` 可执行目标复制为动态库目标 `chromium_net_bridge`（同一套源文件、依赖和编译参数，只编译这个库；每处改动都先校验与上游文本精确匹配），再用 NaiveProxy 自己的 `get-clang.sh` 和 `build.sh` 编译。各平台的步骤在 [`build-platform.yml`](.github/workflows/build-platform.yml)，runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，构建完即到 Arm runner 上测试，不等其他平台。编译对象用 ccache（Linux、macOS）/ sccache（Windows）缓存：PR 只恢复，main 上成功的构建才保存。
+- 导出符号只有 [`exports.map`](bridge/exports.map) 里的 14 个（ELF 用 version script，Mach-O 用 exported symbols list），打包时用 [`tests/check_exports.py`](tests/check_exports.py) 校验。
+- 每个库都在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查两套导出名称和 ABI（与 `bridge.h` 一致）、非法 `host` 的拒绝、启动失败后重试与并发启动只成功一次，经本地 HTTP 代理建立隧道并核对 CONNECT 目标与数据往返，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时返回 `ERR_CERT_COMMON_NAME_INVALID`。
 - [`sync.yml`](.github/workflows/sync.yml)：每天检查 NaiveProxy 的最新正式版，还没有对应的发布就构建并发布。桥接代码有改动时，提高 [`BRIDGE_REVISION`](BRIDGE_REVISION) 即可在下一次同步时发布新修订。
 
 手动构建：Actions → Build → Run workflow，可指定 NaiveProxy 标签，勾选 publish 则发布（只在 main 分支上发布，已存在的版本不会覆盖）。

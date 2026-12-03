@@ -1,31 +1,61 @@
-"""Load a built bridge library and make real TLS connections through it.
+"""Load a built bridge library and exercise it end to end.
 
     python tests/smoke.py path/to/libchromium_net_bridge.{so,dylib} | chromium_net_bridge.dll
 
-Checks, using only the library and the network:
+Checks, using only the library, a local proxy and the network:
   1. both sets of exports (cnb_* and the earlier trojan_net_*) resolve and
-     report the same ABI, and they share one runtime;
-  2. a direct TLS connection with Chrome's stack to a public HTTPS host, whose
+     report the ABI declared in bridge/bridge.h;
+  2. hosts are validated before anything starts: user info, ports, paths,
+     queries, fragments and whitespace are rejected with ERR_INVALID_ARGUMENT,
+     host names and IPv4/IPv6 addresses (bare or bracketed) are accepted;
+  3. a cnb_start with invalid arguments fails and leaves nothing behind: then
+     several threads start at once with valid ones and exactly one succeeds;
+  4. proxy tunnels: cnb_open through a local HTTP proxy sends a CONNECT for the
+     canonical host (lower case, IPv6 in brackets), and data round-trips;
+  5. a direct TLS connection with Chrome's stack to a public HTTPS host, whose
      certificate Chromium verifies, followed by an HTTP exchange over it;
-  3. a connection asking for a name the certificate does not cover fails with
+  6. a connection asking for a name the certificate does not cover fails with
      ERR_CERT_COMMON_NAME_INVALID.
 
-Proxy tunnels (cnb_open) need a NaiveProxy-compatible server and are covered by
-the consuming project's integration tests.
+Tunnels through a NaiveProxy server (HTTPS, padding) are covered by the
+consuming project's integration tests.
 """
 import ctypes
 import os
+from pathlib import Path
+import queue
+import re
+import socket
 import sys
 import threading
 
 HOST = os.environ.get("SMOKE_HOST", "www.google.com")
 TIMEOUT = 30
-EXPECTED_ABI = 2
+HEADER = Path(__file__).resolve().parent.parent / "bridge" / "bridge.h"
+ERR_FAILED = -2
+ERR_INVALID_ARGUMENT = -4
 ERR_CERT_COMMON_NAME_INVALID = -200
-# cnb_start needs a proxy to configure; direct TLS connections never use it.
-UNUSED_PROXY = b"https://user:pass@proxy.invalid:443"
 H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes([0, 0, 0, 4, 0, 0, 0, 0, 0])
 FUNCTIONS = ("abi", "start", "open", "open_tls", "read", "write", "close")
+TUNNEL_PORT = 7  # Never connected to: the local proxy answers for it.
+STARTERS = 8
+
+INVALID_HOSTS = (
+    b"", b"user@example.com", b"user:pass@example.com", b"example.com/path",
+    b"example.com?query", b"example.com#fragment", b"example.com:443",
+    b"[::1]:443", b"::1]", b"[::1", b"[example.com]", b"[127.0.0.1]",
+    b"fe80::1%eth0", b"exa mple.com", b" example.com", b"example.com\t",
+    b"example.com\r\n", b"http://example.com", b"example.com\\path",
+    b"exam%70le.com",
+)
+# Valid host -> the host the CONNECT request must name.
+VALID_HOSTS = (
+    (b"Example.COM", "example.com"),
+    (b"127.0.0.1", "127.0.0.1"),
+    (b"::1", "[::1]"),
+    (b"[::1]", "[::1]"),
+    (b"[0:0::1]", "[::1]"),
+)
 
 DONE = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p)
 # Every callback object stays referenced until the process exits: Chromium may
@@ -40,17 +70,26 @@ def fail(message):
     os._exit(1)
 
 
+def expected_abi():
+    match = re.search(r"^#define CNB_ABI_VERSION (\d+)\s*$", HEADER.read_text(), re.M)
+    if not match:
+        fail(f"no CNB_ABI_VERSION in {HEADER}")
+    return int(match.group(1))
+
+
 class Call:
     """One asynchronous bridge call: wait for its single completion."""
 
     def __init__(self):
         self.event = threading.Event()
         self.result = None
+        self.calls = 0
         self.data = b""
         self.callback = DONE(self._done)
         _callbacks.append(self.callback)
 
     def _done(self, _context, result, data):
+        self.calls += 1
         self.result = result
         if result > 0 and data:
             self.data = ctypes.string_at(data, result)
@@ -59,6 +98,8 @@ class Call:
     def wait(self, what):
         if not self.event.wait(TIMEOUT):
             fail(f"{what} timed out after {TIMEOUT}s")
+        if self.calls != 1:
+            fail(f"{what}: callback ran {self.calls} times")
         return self.result
 
 
@@ -89,6 +130,45 @@ class Api:
         self.close.restype = None
 
 
+class ConnectProxy:
+    """A local HTTP proxy: answers CONNECT, then echoes the tunnel's bytes."""
+
+    def __init__(self):
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.port = self.server.getsockname()[1]
+        self.requests = queue.Queue()
+        threading.Thread(target=self._serve, daemon=True).start()
+
+    def _serve(self):
+        while True:
+            conn, _ = self.server.accept()
+            threading.Thread(target=self._handle, args=(conn,), daemon=True).start()
+
+    def _handle(self, conn):
+        with conn:
+            head = b""
+            while b"\r\n\r\n" not in head:
+                chunk = conn.recv(4096)
+                if not chunk or len(head) > 65536:
+                    return  # e.g. a backup connection that was never used
+                head += chunk
+            head, _, rest = head.partition(b"\r\n\r\n")
+            request = head.split(b"\r\n", 1)[0].decode("latin-1")
+            self.requests.put(request)
+            if not request.startswith("CONNECT "):
+                conn.sendall(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")
+                return
+            conn.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n" + rest)
+            while data := conn.recv(65536):
+                conn.sendall(data)
+
+    def next_request(self, what):
+        try:
+            return self.requests.get(timeout=TIMEOUT)
+        except queue.Empty:
+            fail(f"{what}: the proxy got no request (was a closed tunnel reused?)")
+
+
 def load(path):
     lib = ctypes.CDLL(path)
     apis = []
@@ -100,10 +180,13 @@ def load(path):
     return apis
 
 
-def open_tls(api, host, sni):
+def open_stream(api, host, what, tls=False, sni=None):
     call = Call()
-    stream = api.open_tls(host, 443, sni, call.callback, None)
-    return stream, call.wait(f"TLS connection to {host.decode()} (SNI {sni})")
+    if tls:
+        stream = api.open_tls(host, 443, sni, call.callback, None)
+    else:
+        stream = api.open(host, TUNNEL_PORT, call.callback, None)
+    return stream, call.wait(what)
 
 
 def read_at_least(api, stream, size):
@@ -118,29 +201,87 @@ def read_at_least(api, stream, size):
     return data
 
 
-def main(path):
-    api, old = load(path)
-    abi, old_abi = api.abi(), old.abi()
-    if abi != EXPECTED_ABI or old_abi != abi:
-        fail(f"ABI cnb {abi}, trojan_net {old_abi}; expected {EXPECTED_ABI}")
-    print(f"ABI {abi}; cnb_* and trojan_net_* exports resolve")
+def write(api, stream, data):
+    call = Call()
+    api.write(stream, data, len(data), call.callback, None)
+    if call.wait("write") != len(data):
+        fail(f"write: result {call.result}")
 
-    bad = Call()
-    if api.open_tls(None, 443, None, bad.callback, None) != 0 or bad.wait("null host") >= 0:
-        fail("a NULL host was not rejected")
-    if api.start(UNUSED_PROXY, None) != 0:
-        fail("cnb_start")
-    if old.start(UNUSED_PROXY, None) == 0:
-        fail("a second start succeeded")
 
+def check_hosts(api, started):
+    """Invalid hosts fail at once; valid ones get past validation."""
+    for host in INVALID_HOSTS:
+        for tls in (False, True):
+            name = f"cnb_open{'_tls' if tls else ''}({host!r})"
+            stream, result = open_stream(api, host, name, tls)
+            if stream != 0 or result != ERR_INVALID_ARGUMENT:
+                fail(f"{name}: stream {stream}, result {result}; "
+                     f"expected 0 and ERR_INVALID_ARGUMENT")
+    if not started:
+        # Before cnb_start a valid host passes validation and then fails for
+        # want of a runtime: ERR_FAILED, not ERR_INVALID_ARGUMENT.
+        for host, _ in VALID_HOSTS:
+            stream, result = open_stream(api, host, f"cnb_open({host!r})")
+            if stream != 0 or result != ERR_FAILED:
+                fail(f"cnb_open({host!r}) before start: stream {stream}, result {result}; "
+                     "expected a valid host, then ERR_FAILED")
+    print(f"Hosts: {len(INVALID_HOSTS)} invalid rejected, {len(VALID_HOSTS)} valid accepted")
+
+
+def check_start(apis, proxy_url):
+    api, old = apis
+    if api.start(None, None) != ERR_INVALID_ARGUMENT:
+        fail("cnb_start(NULL) was not rejected")
+    for bad in (b"not a proxy", b"ftp://proxy.invalid:21", b"https://"):
+        if api.start(bad, None) == 0:
+            fail(f"cnb_start({bad!r}) succeeded")
+    # A failed start leaves nothing behind: valid arguments still work, once.
+    barrier = threading.Barrier(STARTERS)
+    results = [None] * STARTERS
+
+    def start(i):
+        barrier.wait()
+        results[i] = apis[i % 2].start(proxy_url, None)
+
+    threads = [threading.Thread(target=start, args=(i,)) for i in range(STARTERS)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(TIMEOUT)
+        if thread.is_alive():
+            fail("concurrent cnb_start did not return")
+    if results.count(0) != 1:
+        fail(f"concurrent cnb_start results {results}; expected exactly one 0")
+    if old.start(proxy_url, None) == 0:
+        fail("a later start succeeded")
+    print(f"Start: invalid arguments rejected, then 1 of {STARTERS} concurrent starts won")
+
+
+def check_tunnels(api, proxy):
+    for host, canonical in VALID_HOSTS:
+        what = f"tunnel to {host.decode()}"
+        stream, result = open_stream(api, host, what)
+        if result != 0 or not stream:
+            fail(f"{what}: stream {stream}, net error {result}")
+        request = proxy.next_request(what)
+        expected = f"CONNECT {canonical}:{TUNNEL_PORT} HTTP/1.1"
+        if request != expected:
+            fail(f"{what}: proxy got {request!r}, expected {expected!r}")
+        payload = b"ping " + host
+        write(api, stream, payload)
+        echo = read_at_least(api, stream, len(payload))
+        if echo != payload:
+            fail(f"{what}: echoed {echo!r}, expected {payload!r}")
+        api.close(stream)
+    print(f"Tunnels: {len(VALID_HOSTS)} CONNECTs to canonical hosts, data round-trips")
+
+
+def check_tls(api, old):
     host = HOST.encode()
-    stream, result = open_tls(api, host, None)
+    stream, result = open_stream(api, host, f"TLS connection to {HOST}", tls=True)
     if result != 0 or not stream:
         fail(f"TLS connection to {HOST}: net error {result}")
-    write = Call()
-    api.write(stream, H2_PREFACE, len(H2_PREFACE), write.callback, None)
-    if write.wait("write") != len(H2_PREFACE):
-        fail(f"write: result {write.result}")
+    write(api, stream, H2_PREFACE)
     # Chrome offers ALPN h2 and http/1.1. An HTTP/2 server answers the preface
     # with a SETTINGS frame (type 4); an HTTP/1.1 one rejects it as a request.
     reply = read_at_least(api, stream, 9)
@@ -153,11 +294,29 @@ def main(path):
     old.close(stream)  # the earlier names drive the same runtime
     print(f"TLS to {HOST}: certificate verified, {kind}")
 
-    _, result = open_tls(api, host, b"wrong-name.invalid")
+    _, result = open_stream(api, host, "TLS with a wrong name", tls=True,
+                            sni=b"wrong-name.invalid")
     if result != ERR_CERT_COMMON_NAME_INVALID:
         fail(f"wrong certificate name: net error {result}, "
              f"expected {ERR_CERT_COMMON_NAME_INVALID} (ERR_CERT_COMMON_NAME_INVALID)")
-    print(f"Wrong name rejected: ERR_CERT_COMMON_NAME_INVALID")
+    print("Wrong name rejected: ERR_CERT_COMMON_NAME_INVALID")
+
+
+def main(path):
+    apis = load(path)
+    api, old = apis
+    want = expected_abi()
+    abi, old_abi = api.abi(), old.abi()
+    if abi != want or old_abi != abi:
+        fail(f"ABI cnb {abi}, trojan_net {old_abi}; expected {want} (bridge.h)")
+    print(f"ABI {abi}; cnb_* and trojan_net_* exports resolve")
+
+    check_hosts(api, started=False)
+    proxy = ConnectProxy()
+    check_start(apis, f"http://127.0.0.1:{proxy.port}".encode())
+    check_hosts(api, started=True)
+    check_tunnels(api, proxy)
+    check_tls(api, old)
     print("PASS", flush=True)
 
 
