@@ -135,7 +135,11 @@ shared_library("{TARGET}") {{
 '''
     new_script = edit(script.read_text(), (
         ('ninja -C "$out" naive\n', f'ninja -C "$out" {TARGET} cnb_static_smoke\n'
-         './gn/out/gn desc "$out" //net:cnb_static_smoke --format=json > "$out/STATIC-LINK.json"\n', 1),
+         # gn reports errors on stdout: show them instead of hiding them in the file.
+         'if ! ./gn/out/gn desc "$out" //net:cnb_static_smoke --format=json > "$out/STATIC-LINK.json"; then\n'
+         '  cat "$out/STATIC-LINK.json" >&2\n'
+         '  exit 1\n'
+         'fi\n', 1),
     ), "build.sh")
 
     for dest, data in contents.items():
