@@ -52,8 +52,10 @@ jobs:
       EXTRA_FLAGS: target_cpu="${{ inputs.cpu }}"
       TAG: ${{ inputs.tag }}
       COMMIT: ${{ inputs.commit }}
-      PLATFORM: ${{ inputs.platform }}
-      LIB: ${{ inputs.lib }}
+      CNB_PLATFORM: ${{ inputs.platform }}
+      # Not LIB or PLATFORM: on Windows LIB is MSVC's library search path (and
+      # the toolchain setup in build.sh rejects it), Platform its target.
+      CNB_LIB: ${{ inputs.lib }}
       BUNDLE: chromium-net-bridge-${{ inputs.release }}-${{ inputs.platform }}
       # Object caches, as NaiveProxy's build.sh uses them: ccache on Linux and
       # macOS (Linux host tools in src/.host_tool_cache), sccache on Windows.
@@ -197,7 +199,7 @@ jobs:
         working-directory: upstream/src
         run: |
           ./build.sh
-          ls -la "out/Release/$LIB"
+          ls -la "out/Release/$CNB_LIB"
       # Statistics, then trim each cache to its limit before it can be saved.
       - name: Object cache statistics
         if: ${{ !cancelled() && steps.prepare.outcome == 'success' }}
@@ -227,20 +229,20 @@ jobs:
           ABI: ${{ inputs.abi }}
         run: |
           mkdir -p "dist/$BUNDLE"
-          cp "upstream/src/out/Release/$LIB" upstream/LICENSE bridge/bridge.h "dist/$BUNDLE/"
-          lib="dist/$BUNDLE/$LIB"
+          cp "upstream/src/out/Release/$CNB_LIB" upstream/LICENSE bridge/bridge.h "dist/$BUNDLE/"
+          lib="dist/$BUNDLE/$CNB_LIB"
           llvm=upstream/src/third_party/llvm-build/Release+Asserts/bin
           info=()
           case "$RUNNER_OS" in
             Linux)
               file "$lib"
-              case "$PLATFORM" in
+              case "$CNB_PLATFORM" in
                 linux-x64) machine='X86-64' ;;
                 linux-arm64) machine='AArch64' ;;
-                *) echo "::error::unknown platform $PLATFORM"; exit 1 ;;
+                *) echo "::error::unknown platform $CNB_PLATFORM"; exit 1 ;;
               esac
               if ! readelf -h "$lib" | grep -E "Machine:.*$machine"; then
-                echo "::error::$LIB is not an $machine library"
+                echo "::error::$CNB_LIB is not an $machine library"
                 exit 1
               fi
               readelf -d "$lib" | grep NEEDED
@@ -277,7 +279,7 @@ jobs:
               ;;
           esac
           {
-            printf 'Platform %s\n' "$PLATFORM"
+            printf 'Platform %s\n' "$CNB_PLATFORM"
             printf 'Requires %s\n' "$requires"
             printf '%s\n' "${info[@]}"
             printf 'Bridge ABI %s\n' "$ABI"
@@ -285,7 +287,7 @@ jobs:
             printf 'NaiveProxy %s\nNaiveProxy commit %s\nChromium %s\n' "$TAG" "$COMMIT" "$CHROMIUM"
           } > "dist/$BUNDLE/BUILD-INFO"
           cd "dist/$BUNDLE"
-          if command -v sha256sum >/dev/null; then sha256sum "$LIB"; else shasum -a 256 "$LIB"; fi > SHA256SUMS
+          if command -v sha256sum >/dev/null; then sha256sum "$CNB_LIB"; else shasum -a 256 "$CNB_LIB"; fi > SHA256SUMS
           cat BUILD-INFO SHA256SUMS
           cd ..
           if [[ "$RUNNER_OS" == Windows ]]; then 7z a -bd "$BUNDLE.zip" "$BUNDLE" >/dev/null; else tar cJf "$BUNDLE.tar.xz" "$BUNDLE"; fi
@@ -293,7 +295,7 @@ jobs:
         if: ${{ !inputs.cross }}
         run: |
           py=python3; [[ "$RUNNER_OS" == Windows ]] && py=python
-          "$py" tests/smoke.py "dist/$BUNDLE/$LIB"
+          "$py" tests/smoke.py "dist/$BUNDLE/$CNB_LIB"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ env.BUNDLE }}
