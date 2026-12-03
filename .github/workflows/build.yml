@@ -10,6 +10,10 @@ on:
         description: NaiveProxy release tag (empty = latest stable)
         type: string
         required: false
+      linux_x64_only:
+        description: Build and test Linux x64 only (without publishing)
+        type: boolean
+        default: false
       publish:
         description: Publish a GitHub release (main branch only)
         type: boolean
@@ -74,13 +78,26 @@ jobs:
 
   # Each platform builds, checks, packages and (natively) smoke-tests in
   # build-platform.yml.
+  build-linux-x64:
+    needs: resolve
+    uses: ./.github/workflows/build-platform.yml
+    with:
+      platform: linux-x64
+      os: ubuntu-22.04
+      cpu: x64
+      lib: libchromium_net_bridge.so
+      tag: ${{ needs.resolve.outputs.tag }}
+      commit: ${{ needs.resolve.outputs.commit }}
+      release: ${{ needs.resolve.outputs.release }}
+      abi: ${{ needs.resolve.outputs.abi }}
+
   build:
+    if: ${{ !inputs.linux_x64_only }}
     needs: resolve
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { platform: linux-x64, os: ubuntu-22.04, cpu: x64, lib: libchromium_net_bridge.so }
           - { platform: mac-arm64, os: macos-26, cpu: arm64, lib: libchromium_net_bridge.dylib }
           - { platform: mac-x64, os: macos-26-intel, cpu: x64, lib: libchromium_net_bridge.dylib }
           - { platform: win-x64, os: windows-2022, cpu: x64, lib: chromium_net_bridge.dll }
@@ -98,6 +115,7 @@ jobs:
 
   # Its own job so its Arm smoke test waits for this build alone.
   build-linux-arm64:
+    if: ${{ !inputs.linux_x64_only }}
     needs: resolve
     name: linux-arm64
     uses: ./.github/workflows/build-platform.yml
@@ -144,7 +162,7 @@ jobs:
   # Only when every platform built and passed its smoke test.
   release:
     if: inputs.publish == true && github.ref == 'refs/heads/main'
-    needs: [resolve, build, build-linux-arm64, smoke-linux-arm64]
+    needs: [resolve, build, build-linux-x64, build-linux-arm64, smoke-linux-arm64]
     runs-on: ubuntu-24.04
     concurrency:
       group: release-${{ needs.resolve.outputs.release }}
