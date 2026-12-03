@@ -231,7 +231,6 @@ jobs:
           mkdir -p "dist/$BUNDLE"
           cp "upstream/src/out/Release/$CNB_LIB" upstream/LICENSE bridge/bridge.h "dist/$BUNDLE/"
           lib="dist/$BUNDLE/$CNB_LIB"
-          llvm=upstream/src/third_party/llvm-build/Release+Asserts/bin
           info=()
           case "$RUNNER_OS" in
             Linux)
@@ -269,13 +268,14 @@ jobs:
               python3 tests/check_exports.py --exact "$lib"
               ;;
             Windows)
-              imports="$("$llvm/llvm-readobj.exe" --coff-imports "$lib")"
-              needed="$(awk '$1 == "Name:" {print $2}' <<<"$imports" | sort -fu | paste -sd' ' -)"
+              # Read from the PE tables by check_exports.py: NaiveProxy's
+              # Windows toolchain has no llvm-readobj.
+              needed="$(python tests/check_exports.py --imports "$lib" | tr -d '\r' | sort -fu | paste -sd' ' -)"
               [[ -n "$needed" ]]
               echo "Imports: $needed"
               requires="Windows x64"
               info+=("Needs $needed")
-              python tests/check_exports.py --readobj "$(cygpath -w "$llvm/llvm-readobj.exe")" "$lib"
+              python tests/check_exports.py "$lib"
               ;;
           esac
           {
