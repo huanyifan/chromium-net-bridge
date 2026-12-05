@@ -205,8 +205,16 @@ class Runtime {
     static const char* argv[] = {"chromium-net-bridge"};
     base::CommandLine::Init(1, argv);
     base::FeatureList::InitInstance(
-        "PartitionConnectionsByNetworkIsolationKey,QuicUseReadMultiple,"
-        "EnableUdpGro,IgnoreQuicCryptoConfigMemoryPressure", "");
+        "PartitionConnectionsByNetworkIsolationKey,"
+#if BUILDFLAG(IS_LINUX) || BUILDFLAG(IS_CHROMEOS) || BUILDFLAG(IS_ANDROID)
+        // Only UDPSocketPosix batches reads (recvmmsg, with UDP_GRO when
+        // EnableUdpGro is on), and only on these platforms. Other POSIX
+        // systems fall back to one RecvFrom per call, and UDPSocketWin's
+        // ReadMultiple is NOTREACHED(): enabling it there kills the process
+        // as soon as a QUIC session starts reading.
+        "QuicUseReadMultiple,EnableUdpGro,"
+#endif
+        "IgnoreQuicCryptoConfigMemoryPressure", "");
     base::ThreadPoolInstance::CreateAndStartWithDefaultParams(
         "chromium_net_bridge");
     url::AddStandardScheme("quic",

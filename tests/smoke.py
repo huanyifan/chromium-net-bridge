@@ -15,7 +15,12 @@ Checks, using only the library, a local proxy and the network:
   5. a direct TLS connection with Chrome's stack to a public HTTPS host, whose
      certificate Chromium verifies, followed by an HTTP exchange over it;
   6. a connection asking for a name the certificate does not cover fails with
-     ERR_CERT_COMMON_NAME_INVALID.
+     ERR_CERT_COMMON_NAME_INVALID;
+  7. in a second process (the runtime starts once per process), a tunnel
+     through a quic:// proxy: a local UDP socket receives the QUIC session's
+     first datagram, which is only sent after the session started reading,
+     echoes it back and receives more. This is where the session reads its
+     UDP socket (ReadMultiple or Read, depending on enabled features).
 
 Tunnels through a NaiveProxy server (HTTPS, padding) are covered by the
 consuming project's integration tests.
@@ -26,6 +31,7 @@ from pathlib import Path
 import queue
 import re
 import socket
+import subprocess
 import sys
 import threading
 
@@ -302,6 +308,48 @@ def check_tls(api, old):
     print("Wrong name rejected: ERR_CERT_COMMON_NAME_INVALID")
 
 
+def quic_child(path):
+    """Open a tunnel through a quic:// proxy that is only a local UDP socket."""
+    api, _ = load(path)
+    server = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    server.bind(("127.0.0.1", 0))
+    server.settimeout(TIMEOUT)
+    port = server.getsockname()[1]
+    if api.start(f"quic://127.0.0.1:{port}".encode(), None) != 0:
+        fail("cnb_start with a quic:// proxy failed")
+    call = Call()
+    stream = api.open(b"127.0.0.1", TUNNEL_PORT, call.callback, None)
+    count = 0
+    try:
+        # The session starts reading its socket before it sends anything.
+        first, client = server.recvfrom(65536)
+        count = 1
+        # Hand it a datagram to read (its own, which it drops), then wait for
+        # it to send again, still alive.
+        server.sendto(first, client)
+        while count < 3:
+            server.recvfrom(65536)
+            count += 1
+    except socket.timeout:
+        fail(f"QUIC: {count} datagrams from the session in {TIMEOUT}s; "
+             f"open result {call.result}")
+    if stream:
+        api.close(stream)
+    print(f"QUIC: the session read its UDP socket and sent {count} datagrams")
+
+
+def check_quic(path):
+    child = subprocess.run([sys.executable, os.path.abspath(__file__), "--quic", path],
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True, timeout=TIMEOUT * 2)
+    output = child.stdout.strip()
+    if child.returncode != 0:
+        # Unsigned, so a Windows exception code reads as e.g. 0x80000003.
+        fail(f"QUIC check exited with {child.returncode} "
+             f"({child.returncode & 0xFFFFFFFF:#x}): {output}")
+    print(output)
+
+
 def main(path):
     apis = load(path)
     api, old = apis
@@ -317,14 +365,16 @@ def main(path):
     check_hosts(api, started=True)
     check_tunnels(api, proxy)
     check_tls(api, old)
+    check_quic(path)
     print("PASS", flush=True)
 
 
 if __name__ == "__main__":
-    if len(sys.argv) != 2:
+    quic = sys.argv[1:2] == ["--quic"]
+    if len(sys.argv) != 2 + quic:
         raise SystemExit(__doc__)
     try:
-        main(os.path.abspath(sys.argv[1]))
+        (quic_child if quic else main)(os.path.abspath(sys.argv[-1]))
     except BaseException as error:  # noqa: BLE001 - any failure ends the process here
         fail(f"{type(error).__name__}: {error}")
     sys.stdout.flush()
