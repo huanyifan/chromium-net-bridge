@@ -7,6 +7,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -167,7 +168,18 @@ struct Completion {
   }
 };
 
+// Chromium advertises 15 MiB per QUIC connection and 6 MiB per stream.
+// PartitionConnectionsByNetworkIsolationKey is enabled below. Reuse a key
+// only while two streams can fit, including pending opens and lingering writes.
+// All reservations and releases run on the network thread.
+struct QuicPartition {
+  net::NetworkAnonymizationKey key =
+      net::NetworkAnonymizationKey::CreateTransient();
+  size_t active = 0;
+};
+
 struct Tunnel {
+  std::optional<size_t> quic_partition;
   // Proxy tunnels: padding wraps the socket held by handle and must be
   // destroyed first (members are destroyed in reverse order).
   net::ClientSocketHandle handle;
@@ -268,6 +280,20 @@ class Runtime {
     }
     auto tunnel = std::make_unique<Tunnel>();
     tunnel->open = done;
+    net::NetworkAnonymizationKey key;
+    if (config_.proxy_chains.front().Last().is_quic()) {
+      size_t index = 0;
+      while (index < partitions_.size() && partitions_[index].active >= 2) {
+        ++index;
+      }
+      if (index == partitions_.size()) {
+        partitions_.emplace_back();
+      }
+      auto& partition = partitions_[index];
+      ++partition.active;
+      tunnel->quic_partition = index;
+      key = partition.key;
+    }
     auto* handle = &tunnel->handle;
     tunnels_.emplace(id, std::move(tunnel));
 
@@ -276,7 +302,7 @@ class Runtime {
     proxy.UseProxyChain(config_.proxy_chains.front());
     const int result = net::InitSocketHandleForHttpRequest(
         std::move(endpoint), net::LOAD_IGNORE_LIMITS, net::MAXIMUM_PRIORITY,
-        session, proxy, {}, net::PRIVACY_MODE_DISABLED, {},
+        session, proxy, {}, net::PRIVACY_MODE_DISABLED, std::move(key),
         net::SecureDnsPolicy::kDisable, net::SocketTag(),
         net::handles::kInvalidNetworkHandle, net::NetLogWithSource(), handle,
         base::BindOnce(&Runtime::Opened, base::Unretained(this), id),
@@ -366,6 +392,9 @@ class Runtime {
       connection->Disconnect();
     }
     tunnel->handle.Reset();
+    if (tunnel->quic_partition) {
+      --partitions_[*tunnel->quic_partition].active;
+    }
     tunnel->open.Complete(net::ERR_ABORTED);
     tunnel->read.Complete(net::ERR_ABORTED);
     tunnel->write.Complete(net::ERR_ABORTED);
@@ -683,6 +712,7 @@ class Runtime {
   std::unique_ptr<net::URLRequestContext> cert_context_;
   scoped_refptr<net::CertNetFetcherURLRequest> cert_fetcher_;
   std::unique_ptr<net::URLRequestContext> context_;
+  std::deque<QuicPartition> partitions_;
   std::map<uint64_t, std::unique_ptr<Tunnel>> tunnels_;
 };
 

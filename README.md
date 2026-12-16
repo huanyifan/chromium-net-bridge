@@ -33,6 +33,8 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 见 [`bridge/bridge.h`](bridge/bridge.h)。负数结果是 Chromium 的 net 错误码（`net/base/net_error_list.h`）。
 
+通过 `quic://` 建立的隧道按 Chromium 的网络匿名化键分组，每组最多两条并发隧道。当前 Chromium 为每条流分配 6 MiB 初始接收窗口，连接共享 15 MiB。分组可避免多条停读的流耗尽其他组的连接额度。建连中的隧道和正在排空写队列的隧道仍占用名额，销毁后名额可复用。高并发会使用更多 QUIC 连接。HTTP/2 和直连 TLS 的行为保持不变。
+
 | ABI | 函数 |
 |---|---|
 | 1 | `cnb_abi`、`cnb_start`、`cnb_open`（经代理的隧道）、`cnb_read`、`cnb_write`、`cnb_close` |
