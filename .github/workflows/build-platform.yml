@@ -109,8 +109,12 @@ jobs:
         run: |
           curl --fail --location --retry 3 --silent --show-error --output ninja-win.zip \
             https://github.com/ninja-build/ninja/releases/download/v1.10.2/ninja-win.zip
-          unzip -oq ninja-win.zip -d ~/bin
-          echo "$HOME/bin" >> "$GITHUB_PATH"
+          python -m zipfile -e ninja-win.zip "$HOME/bin"
+          cygpath -w "$HOME/bin" >> "$GITHUB_PATH"
+          # On a cold cache NaiveProxy also unpacks GN with unzip.
+          if ! command -v unzip >/dev/null; then
+            sed -i 's|unzip gn.zip -d gn/out|python -m zipfile -e gn.zip gn/out|' upstream/src/get-clang.sh
+          fi
 
       - name: Cache toolchain, PGO profiles and sysroot
         uses: actions/cache@v6
