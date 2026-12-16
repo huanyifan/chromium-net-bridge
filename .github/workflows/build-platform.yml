@@ -99,9 +99,21 @@ jobs:
       - name: Install build tools (macOS)
         if: runner.os == 'macOS'
         run: |
-          brew install ninja ccache
+          if [[ "$(uname -m)" == x86_64 ]]; then
+            # Homebrew no longer supplies ccache bottles for Intel macOS.
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/ccache.tar.gz" \
+              https://github.com/ccache/ccache/releases/download/v4.14/ccache-4.14-darwin.tar.gz
+            echo "353a81ea8680d93387102cfde288ebed381a54272cfdc18224f241add6332b39  $RUNNER_TEMP/ccache.tar.gz" | shasum -a 256 -c -
+            tar xzf "$RUNNER_TEMP/ccache.tar.gz" -C "$RUNNER_TEMP" ccache-4.14-darwin/ccache
+            echo "$RUNNER_TEMP/ccache-4.14-darwin" >> "$GITHUB_PATH"
+          else
+            brew install ninja ccache
+          fi
           python3 -m venv "$RUNNER_TEMP/cnb-python"
           "$RUNNER_TEMP/cnb-python/bin/python" -m pip install --quiet requests setuptools
+          if ! command -v ninja >/dev/null; then
+            "$RUNNER_TEMP/cnb-python/bin/python" -m pip install --quiet --only-binary=:all: ninja
+          fi
           echo "$RUNNER_TEMP/cnb-python/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/cnb-python/bin/python" --version
       - name: Install build tools (Windows)
