@@ -20,7 +20,15 @@ FILES = (
     ("exports.map", EXPORTS_MAP),
 )
 EXPORTS_DEF = "cnb_bridge_exports.def"
-EXPECTED_EXPORTS = 14
+EXPECTED_EXPORTS = 15
+# QUICHE flags bridge.cc sets by name for cnb_set_option("quic_congestion_control").
+# SetQuicFlagByName ignores unknown names, so a renamed flag would silently
+# leave CUBIC in place; refuse to install into such a tree instead.
+QUICHE_FLAGS_LIST = "net/third_party/quiche/src/quiche/common/quiche_feature_flags_list.h"
+QUICHE_FLAGS = (
+    "quiche_reloadable_flag_quic_default_to_bbr",
+    "quiche_reloadable_flag_quic_default_to_bbr_v2",
+)
 
 
 def exported_symbols(here=HERE):
@@ -47,6 +55,19 @@ def exported_symbols(here=HERE):
     return symbols
 
 
+def check_quiche_flags(source):
+    """Each flag bridge.cc sets by name is declared once in the source tree."""
+    path = Path(source) / QUICHE_FLAGS_LIST
+    if not path.is_file():
+        raise ValueError(f"{path} not found; upstream QUICHE changed")
+    text = path.read_text()
+    for flag in QUICHE_FLAGS:
+        found = len(re.findall(rf"QUICHE_FLAG\(\s*bool,\s*{flag},", text))
+        if found != 1:
+            raise ValueError(f"{QUICHE_FLAGS_LIST}: expected one bool flag {flag}, "
+                             f"found {found}; upstream QUICHE changed")
+
+
 def edit(text, edits, what):
     """Apply (old, new, count) replacements in order, each matching `count` times."""
     for old, new, count in edits:
@@ -67,6 +88,7 @@ def install(source):
 
     # Read and check everything before changing anything.
     symbols = exported_symbols()
+    check_quiche_flags(source)
     contents = {dest: (HERE / src).read_bytes() for src, dest in FILES}
     # Mach-O: ld64 takes the C names with their leading underscore.
     contents[EXPORTS_LIST] = "".join(f"_{s}\n" for s in symbols).encode()

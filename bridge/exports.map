@@ -2,6 +2,7 @@
   global:
     cnb_abi;
     cnb_start;
+    cnb_set_option;
     cnb_open;
     cnb_open_tls;
     cnb_read;

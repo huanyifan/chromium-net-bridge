@@ -8,8 +8,11 @@ Checks, using only the library, a local proxy and the network:
   2. hosts are validated before anything starts: user info, ports, paths,
      queries, fragments and whitespace are rejected with ERR_INVALID_ARGUMENT,
      host names and IPv4/IPv6 addresses (bare or bracketed) are accepted;
-  3. a cnb_start with invalid arguments fails and leaves nothing behind: then
-     several threads start at once with valid ones and exactly one succeeds;
+  3. cnb_set_option (ABI 3, cnb_* only) refuses NULL, unknown names and
+     unknown values and takes every valid one before the start; a cnb_start
+     with invalid arguments fails and leaves nothing behind: then several
+     threads start at once with valid ones and exactly one succeeds; after
+     that cnb_set_option fails with ERR_FAILED;
   4. proxy tunnels: cnb_open through a local HTTP proxy sends a CONNECT for the
      canonical host (lower case, IPv6 in brackets), and data round-trips;
   5. a direct TLS connection with Chrome's stack to a public HTTPS host, whose
@@ -20,7 +23,9 @@ Checks, using only the library, a local proxy and the network:
      through a quic:// proxy: a local UDP socket receives the QUIC session's
      first datagram, which is only sent after the session started reading,
      echoes it back and receives more. This is where the session reads its
-     UDP socket (ReadMultiple or Read, depending on enabled features).
+     UDP socket (ReadMultiple or Read, depending on enabled features). The
+     child sets quic_congestion_control to bbr2 first, so the session runs
+     with BBRv2 (that the flag picks it is checked by the consuming project).
 
 Tunnels through a NaiveProxy server (HTTPS, padding) are covered by the
 consuming project's integration tests.
@@ -134,6 +139,11 @@ class Api:
         self.close = get("close")
         self.close.argtypes = [ctypes.c_uint64]
         self.close.restype = None
+        # ABI 3 added it under the cnb_ names only.
+        self.set_option = getattr(lib, "cnb_set_option", None) if prefix == "cnb_" else None
+        if self.set_option is not None:
+            self.set_option.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+            self.set_option.restype = ctypes.c_int
 
 
 class ConnectProxy:
@@ -183,6 +193,8 @@ def load(path):
         if missing:
             fail(f"missing exports: {', '.join(missing)}")
         apis.append(Api(lib, prefix))
+    if apis[0].set_option is None:
+        fail("missing export: cnb_set_option")
     return apis
 
 
@@ -232,6 +244,36 @@ def check_hosts(api, started):
                 fail(f"cnb_open({host!r}) before start: stream {stream}, result {result}; "
                      "expected a valid host, then ERR_FAILED")
     print(f"Hosts: {len(INVALID_HOSTS)} invalid rejected, {len(VALID_HOSTS)} valid accepted")
+
+
+INVALID_OPTIONS = (
+    (None, b"bbr2"), (b"quic_congestion_control", None),
+    (b"quic_congestion_control", b""), (b"quic_congestion_control", b"reno"),
+    (b"quic_congestion_control", b"BBR2"), (b"quic_congestion_control", b"bbr2 "),
+    (b"", b"bbr2"), (b"no_such_option", b"bbr2"), (b"QUIC_CONGESTION_CONTROL", b"bbr2"),
+)
+CONGESTION_CONTROLS = (b"bbr", b"bbr2", b"cubic")
+
+
+def check_options_before_start(api):
+    for name, value in INVALID_OPTIONS:
+        if api.set_option(name, value) != ERR_INVALID_ARGUMENT:
+            fail(f"cnb_set_option({name!r}, {value!r}) was not rejected")
+    # Every valid value is taken; the last one (cubic, Chromium's default) stays.
+    for value in CONGESTION_CONTROLS:
+        if api.set_option(b"quic_congestion_control", value) != 0:
+            fail(f"cnb_set_option(quic_congestion_control, {value!r}) failed")
+    print(f"Options: {len(INVALID_OPTIONS)} invalid rejected, "
+          f"{len(CONGESTION_CONTROLS)} congestion controllers taken before start")
+
+
+def check_options_after_start(api):
+    for value in CONGESTION_CONTROLS:
+        if api.set_option(b"quic_congestion_control", value) != ERR_FAILED:
+            fail(f"cnb_set_option({value!r}) after start: expected ERR_FAILED")
+    if api.set_option(b"no_such_option", b"x") != ERR_INVALID_ARGUMENT:
+        fail("an invalid option after start: expected ERR_INVALID_ARGUMENT")
+    print("Options: fixed after start (ERR_FAILED)")
 
 
 def check_start(apis, proxy_url):
@@ -315,6 +357,8 @@ def quic_child(path):
     server.bind(("127.0.0.1", 0))
     server.settimeout(TIMEOUT)
     port = server.getsockname()[1]
+    if api.set_option(b"quic_congestion_control", b"bbr2") != 0:
+        fail("cnb_set_option(quic_congestion_control, bbr2) failed")
     if api.start(f"quic://127.0.0.1:{port}".encode(), None) != 0:
         fail("cnb_start with a quic:// proxy failed")
     call = Call()
@@ -335,7 +379,7 @@ def quic_child(path):
              f"open result {call.result}")
     if stream:
         api.close(stream)
-    print(f"QUIC: the session read its UDP socket and sent {count} datagrams")
+    print(f"QUIC (bbr2): the session read its UDP socket and sent {count} datagrams")
 
 
 def check_quic(path):
@@ -360,8 +404,10 @@ def main(path):
     print(f"ABI {abi}; cnb_* and trojan_net_* exports resolve")
 
     check_hosts(api, started=False)
+    check_options_before_start(api)
     proxy = ConnectProxy()
     check_start(apis, f"http://127.0.0.1:{proxy.port}".encode())
+    check_options_after_start(api)
     check_hosts(api, started=True)
     check_tunnels(api, proxy)
     check_tls(api, old)
