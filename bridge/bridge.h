@@ -7,7 +7,8 @@
 // Version of this interface, returned by cnb_abi().
 // 1: proxy tunnels (start/open/read/write/close).
 // 2: adds cnb_open_tls, a direct TLS connection with Chrome's TLS stack.
-#define CNB_ABI_VERSION 2
+// 3: adds cnb_set_option, runtime options given before cnb_start.
+#define CNB_ABI_VERSION 3
 
 // Define CNB_STATIC when linking the archive. The DLL uses a .def export list
 // so the same Windows object files can also be used by static callers.
@@ -47,6 +48,16 @@ CNB_API uint32_t cnb_abi(void);
 // ip"; NULL or "" for none). Returns 0, or a net error. Direct TLS streams do
 // not use the proxy, but a valid one is still required.
 CNB_API int cnb_start(const char* proxy_url, const char* host_rules);
+
+// ABI 3: set a runtime option; only before cnb_start succeeds. Returns 0,
+// ERR_INVALID_ARGUMENT for a NULL, unknown name or value (nothing changes), or
+// ERR_FAILED once the runtime has started. A later call replaces the value; an
+// option set before a failed start still applies to the next one. Options:
+//
+//   "quic_congestion_control": "cubic" (Chromium's default when unset), "bbr"
+//       or "bbr2" -- the congestion controller of the QUIC connections the
+//       runtime opens (QUICHE's quic_default_to_bbr / _v2 flags, process-wide).
+CNB_API int cnb_set_option(const char* name, const char* value);
 
 // A tunnel to host:port through the proxy. Returns the stream id (0 on
 // immediate failure); the callback reports 0 when it is open, or a net error.

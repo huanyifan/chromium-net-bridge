@@ -6,6 +6,7 @@
 #include <atomic>
 #include <cstring>
 #include <deque>
+#include <iterator>
 #include <map>
 #include <optional>
 #include <string>
@@ -33,6 +34,7 @@
 #include "net/log/net_log_source.h"
 #include "net/net_buildflags.h"
 #include "net/proxy_resolution/proxy_info.h"
+#include "net/quic/set_quic_flag.h"
 #include "net/socket/client_socket_factory.h"
 #include "net/socket/ssl_client_socket.h"
 #include "net/socket/stream_socket.h"
@@ -719,6 +721,37 @@ class Runtime {
 std::atomic<Runtime*> runtime{nullptr};
 std::atomic<uint64_t> next_id{1};
 
+// Serializes cnb_start and cnb_set_option, so the start that wins sees every
+// option set before it and none set after.
+base::Lock& StartLock() {
+  static base::NoDestructor<base::Lock> lock;
+  return *lock;
+}
+
+// Options from cnb_set_option, applied by cnb_start. Guarded by StartLock().
+struct Options {
+  std::optional<std::string> congestion_control;
+};
+
+Options& PendingOptions() {
+  static base::NoDestructor<Options> options;
+  return *options;
+}
+
+constexpr std::string_view kCongestionControls[] = {"cubic", "bbr", "bbr2"};
+
+// QUICHE picks a connection's congestion controller from these flags when the
+// connection is created (GetDefaultCongestionControlType: bbr_v2 first, then
+// bbr, else CUBIC), so they are set before the runtime opens any. Set by name,
+// which ignores unknown names: install_bridge.py refuses a source tree that
+// lacks either flag.
+void ApplyCongestionControl(std::string_view name) {
+  net::SetQuicFlagByName("FLAGS_quiche_reloadable_flag_quic_default_to_bbr_v2",
+                         name == "bbr2" ? "true" : "false");
+  net::SetQuicFlagByName("FLAGS_quiche_reloadable_flag_quic_default_to_bbr",
+                         name == "bbr" ? "true" : "false");
+}
+
 }  // namespace
 
 #define CNB_EXPORT extern "C" CNB_API
@@ -732,13 +765,37 @@ CNB_EXPORT int cnb_start(const char* proxy, const char* rules) {
     return net::ERR_INVALID_ARGUMENT;
   }
   // Serialized: one configuration wins; a failed one leaves nothing behind.
-  static base::NoDestructor<base::Lock> lock;
-  base::AutoLock guard(*lock);
+  base::AutoLock guard(StartLock());
   static base::NoDestructor<Runtime> instance;
-  if (runtime.load() || !instance->Start(proxy, rules ? rules : "")) {
+  if (runtime.load()) {
+    return net::ERR_FAILED;
+  }
+  if (const auto& congestion_control = PendingOptions().congestion_control) {
+    ApplyCongestionControl(*congestion_control);
+  }
+  if (!instance->Start(proxy, rules ? rules : "")) {
     return net::ERR_FAILED;
   }
   runtime.store(instance.get());
+  return net::OK;
+}
+
+CNB_EXPORT int cnb_set_option(const char* name, const char* value) {
+  if (!name || !value) {
+    return net::ERR_INVALID_ARGUMENT;
+  }
+  const std::string_view key(name);
+  const std::string_view setting(value);
+  if (key != "quic_congestion_control" ||
+      std::find(std::begin(kCongestionControls), std::end(kCongestionControls),
+                setting) == std::end(kCongestionControls)) {
+    return net::ERR_INVALID_ARGUMENT;
+  }
+  base::AutoLock guard(StartLock());
+  if (runtime.load()) {
+    return net::ERR_FAILED;
+  }
+  PendingOptions().congestion_control = std::string(setting);
   return net::OK;
 }
 

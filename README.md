@@ -39,8 +39,15 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 |---|---|
 | 1 | `cnb_abi`、`cnb_start`、`cnb_open`（经代理的隧道）、`cnb_read`、`cnb_write`、`cnb_close` |
 | 2 | `cnb_open_tls`：用 Chrome 的 TLS 栈直连 `host:port`，按 `sni` 校验证书 |
+| 3 | `cnb_set_option`：在 `cnb_start` 之前设置运行时选项 |
 
-早期的 `trojan_net_*` 名称作为同一组函数的别名保留，两套名称共享同一个运行时。调用方应先用 `cnb_abi()` 检查版本。
+早期的 `trojan_net_*` 名称作为 ABI 2 及以前函数的别名保留，两套名称共享同一个运行时；ABI 3 起新增的函数只有 `cnb_*` 名称。调用方应先用 `cnb_abi()` 检查版本。
+
+`cnb_set_option(name, value)` 只能在 `cnb_start` 成功之前调用，成功返回 0；名称或取值为 NULL、不认识时返回 `ERR_INVALID_ARGUMENT`，什么都不改；运行时已启动则返回 `ERR_FAILED`。同一选项再设一次会覆盖前值；启动失败后，已设的选项对下一次启动仍然有效。目前只有一个选项：
+
+| 名称 | 取值 | 作用 |
+|---|---|---|
+| `quic_congestion_control` | `cubic`（不设时 Chromium 的默认）、`bbr`、`bbr2` | 运行时新建的 QUIC 连接使用的拥塞控制算法，经由 QUICHE 的进程级标志 `quic_default_to_bbr` / `quic_default_to_bbr_v2` 设置。`install_bridge.py` 会检查这两个标志在所用源码中存在，否则拒绝安装，避免按名称设置时被静默忽略 |
 
 调用约定：
 
