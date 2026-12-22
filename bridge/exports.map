@@ -7,6 +7,7 @@
     cnb_open_tls;
     cnb_read;
     cnb_write;
+    cnb_shutdown_write;
     cnb_close;
     trojan_net_abi;
     trojan_net_start;

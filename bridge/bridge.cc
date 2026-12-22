@@ -36,6 +36,7 @@
 #include "net/proxy_resolution/proxy_info.h"
 #include "net/quic/set_quic_flag.h"
 #include "net/socket/client_socket_factory.h"
+#include "net/socket/cnb_half_close.h"
 #include "net/socket/ssl_client_socket.h"
 #include "net/socket/stream_socket.h"
 #include "net/ssl/ssl_config.h"
@@ -200,6 +201,10 @@ struct Tunnel {
   bool send_pending = false;
   int send_error = 0;
   bool closing = false;
+  // End of the write side, sent behind everything in `outgoing`.
+  bool finishing = false;
+  bool finish_sent = false;
+  int finish_result = 1;  // 1: not finished; 0: finished; negative: net error.
   // Read pump: socket reads run ahead into `queued`; a caller's read takes up to
   // `read_size` bytes of it in one callback, often several TLS records.
   scoped_refptr<net::IOBufferWithSize> pump_buffer;
@@ -211,6 +216,7 @@ struct Tunnel {
   Completion open;
   Completion read;
   Completion write;
+  Completion finish;
 };
 
 class Runtime {
@@ -337,8 +343,9 @@ class Runtime {
       done.Complete(net::ERR_INVALID_ARGUMENT);
       return;
     }
-    if (tunnel->send_error) {
-      done.Complete(tunnel->send_error);
+    if (tunnel->send_error || tunnel->finishing) {
+      done.Complete(tunnel->send_error ? tunnel->send_error
+                                       : net::ERR_SOCKET_NOT_CONNECTED);
       return;
     }
     const size_t size = buffer->size();
@@ -352,9 +359,25 @@ class Runtime {
     Send(id);
   }
 
-  // Like closing a socket: accepted writes still go out (for up to
-  // kLingerLimit); a write still waiting for room is dropped and reported
-  // ERR_ABORTED; everything else ends now.
+  void ShutdownWrite(uint64_t id, Completion done) {
+    auto* tunnel = Find(id);
+    if (!tunnel || tunnel->closing || !(tunnel->socket || tunnel->direct) ||
+        tunnel->write.callback || tunnel->finish.callback) {
+      done.Complete(net::ERR_INVALID_ARGUMENT);
+      return;
+    }
+    if (tunnel->finishing) {
+      done.Complete(tunnel->finish_result);
+      return;
+    }
+    tunnel->finishing = true;
+    tunnel->finish = done;
+    Send(id);
+  }
+
+  // Like closing a socket: accepted writes, and the end of the write side if it
+  // was asked for, still go out (for up to kLingerLimit); a write still waiting
+  // for room is dropped and reported ERR_ABORTED; everything else ends now.
   void Close(uint64_t id) {
     auto* tunnel = Find(id);
     if (!tunnel || tunnel->closing) {
@@ -364,8 +387,10 @@ class Runtime {
     tunnel->open.Complete(net::ERR_ABORTED);
     tunnel->read.Complete(net::ERR_ABORTED);
     tunnel->write.Complete(net::ERR_ABORTED);
-    if (!tunnel->outgoing.empty() && !tunnel->send_error &&
-        (tunnel->socket || tunnel->direct)) {
+    tunnel->finish.Complete(net::ERR_ABORTED);
+    const bool unsent = !tunnel->outgoing.empty() ||
+                        (tunnel->finishing && tunnel->finish_result > 0);
+    if (unsent && !tunnel->send_error && (tunnel->socket || tunnel->direct)) {
       tunnel->closing = true;
       io_thread_.task_runner()->PostDelayedTask(
           FROM_HERE,
@@ -400,6 +425,7 @@ class Runtime {
     tunnel->open.Complete(net::ERR_ABORTED);
     tunnel->read.Complete(net::ERR_ABORTED);
     tunnel->write.Complete(net::ERR_ABORTED);
+    tunnel->finish.Complete(net::ERR_ABORTED);
   }
 
   // A TLS connection straight to host:port using Chrome's TLS stack and the
@@ -644,6 +670,21 @@ class Runtime {
         return;
       }
       if (tunnel->outgoing.empty() || tunnel->send_error) {
+        if (tunnel->finishing && tunnel->finish_result > 0) {
+          if (tunnel->send_error) {
+            Finished(id, tunnel->send_error);
+          } else if (!std::exchange(tunnel->finish_sent, true)) {
+            // Padding frames are complete here, so this goes to the socket
+            // below the padding.
+            const int result = net::cnb::ShutdownWrite(
+                tunnel->direct ? tunnel->direct.get() : tunnel->handle.socket(),
+                base::BindOnce(&Runtime::Finished, base::Unretained(this), id));
+            if (result != net::ERR_IO_PENDING) {
+              Finished(id, result);
+            }
+          }
+          return;
+        }
         if (tunnel->closing) {
           Destroy(id);
         }
@@ -667,6 +708,19 @@ class Runtime {
         return;
       }
       Consumed(tunnel, result);
+    }
+  }
+
+  // May run inside the socket, which must outlive the call.
+  void Finished(uint64_t id, int result) {
+    auto* tunnel = Find(id);
+    if (!tunnel || tunnel->finish_result <= 0) {
+      return;
+    }
+    tunnel->finish_result = result;
+    tunnel->finish.Complete(result);
+    if (tunnel->closing) {
+      Post(&Runtime::Destroy, id);
     }
   }
 
@@ -868,6 +922,14 @@ CNB_EXPORT void cnb_write(uint64_t stream, const char* data, size_t size,
   // the reservation back; the callback runs here instead.
   if (!engine->Post(&Runtime::Write, stream, std::move(buffer),
                     std::move(in_flight), done)) {
+    done.Complete(net::ERR_INVALID_ARGUMENT);
+  }
+}
+
+CNB_EXPORT void cnb_shutdown_write(uint64_t stream, cnb_done fn, void* ctx) {
+  Completion done{fn, ctx};
+  auto* engine = runtime.load();
+  if (!engine || !engine->Post(&Runtime::ShutdownWrite, stream, done)) {
     done.Complete(net::ERR_INVALID_ARGUMENT);
   }
 }

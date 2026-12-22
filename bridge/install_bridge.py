@@ -20,7 +20,7 @@ FILES = (
     ("exports.map", EXPORTS_MAP),
 )
 EXPORTS_DEF = "cnb_bridge_exports.def"
-EXPECTED_EXPORTS = 15
+EXPECTED_EXPORTS = 16
 # QUICHE flags bridge.cc sets by name for cnb_set_option("quic_congestion_control").
 # SetQuicFlagByName ignores unknown names, so a renamed flag would silently
 # leave CUBIC in place; refuse to install into such a tree instead.
@@ -165,6 +165,10 @@ shared_library("{TARGET}") {{
          'fi\n', 1),
     ), "build.sh")
 
+    import half_close
+    changes = half_close.prepare(net, edit)
+    for path, text in changes.items():
+        path.write_text(text)
     for dest, data in contents.items():
         (tools / dest).write_bytes(data)
     build.write_text(existing + "\n\n" + target)

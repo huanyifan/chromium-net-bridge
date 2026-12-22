@@ -40,6 +40,7 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 | 1 | `cnb_abi`、`cnb_start`、`cnb_open`（经代理的隧道）、`cnb_read`、`cnb_write`、`cnb_close` |
 | 2 | `cnb_open_tls`：用 Chrome 的 TLS 栈直连 `host:port`，按 `sni` 校验证书 |
 | 3 | `cnb_set_option`：在 `cnb_start` 之前设置运行时选项 |
+| 4 | `cnb_shutdown_write`：只结束写方向，读方向继续 |
 
 早期的 `trojan_net_*` 名称作为 ABI 2 及以前函数的别名保留，两套名称共享同一个运行时；ABI 3 起新增的函数只有 `cnb_*` 名称。调用方应先用 `cnb_abi()` 检查版本。
 
@@ -55,12 +56,13 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 - 运行时是进程级的：`cnb_start` 最多成功一次，之后 Chromium 的线程一直运行到进程结束，库不能再卸载（不要 `dlclose` / `FreeLibrary`）。
 - 每个流同一时间只能有一个读和一个写。写回调报告 `size` 表示数据已进入发送队列；报错则这批数据不会发出。已复制但网络线程尚未接收的写入数据全局上限 16 MiB，超出时立即以 `ERR_INSUFFICIENT_RESOURCES` 失败。
 - `host` 只接受域名、IPv4 或 IPv6（带不带方括号均可）；含用户信息、端口、路径、查询、片段或空白的一律以 `ERR_INVALID_ARGUMENT` 立即失败。
+- `cnb_shutdown_write` 排在已接受的数据之后：HTTP/2 隧道发 END_STREAM，HTTP/3 隧道发 FIN，直连 TLS 发 close_notify。回调报告 0 表示全部已离开该流的缓冲，此后再 `cnb_close` 不会截断它。反过来，对端先结束时本端仍可继续写。Chromium 自身没有这一操作，由 [`half_close.py`](bridge/half_close.py) 在安装时修改对应的套接字源码，锚点不符就拒绝安装。经 HTTP/1.1 代理的隧道返回 `ERR_NOT_IMPLEMENTED`。
 - `cnb_close` 立即返回，未完成的回调以 `ERR_ABORTED` 结束；已接受的数据仍会在 30 秒内尽量发完，与关闭套接字相同。
 
 ## 怎么构建的
 
 - [`build.yml`](.github/workflows/build.yml)：按标签拉取 NaiveProxy 源码，固定到标签对应的提交，用 [`install_bridge.py`](bridge/install_bridge.py) 从 `naive` 可执行目标提取两种库共用的 GN `source_set`。一次 Ninja 构建复用这些编译对象，链接动态库并归档完整静态库，使用 NaiveProxy 自己的工具链和构建参数。各平台的步骤在 [`build-platform.yml`](.github/workflows/build-platform.yml)，runner 与 NaiveProxy 官方构建相同；Linux arm64 在 x64 上交叉编译，构建完即到 Arm runner 上测试，不等其他平台。编译对象用 ccache（Linux、macOS）/ sccache（Windows）缓存：PR 只恢复，main 上成功的构建才保存。
-- 动态库的桥接接口导出符号有 [`exports.map`](bridge/exports.map) 里的 14 个（ELF 用 version script，Mach-O 用 exported symbols list，Windows 用 .def），打包时用 [`tests/check_exports.py`](tests/check_exports.py) 校验。
+- 动态库的桥接接口导出符号有 [`exports.map`](bridge/exports.map) 里的 16 个（ELF 用 version script，Mach-O 用 exported symbols list，Windows 用 .def），打包时用 [`tests/check_exports.py`](tests/check_exports.py) 校验。
 - 静态库由一个 C 程序直接链接，并在对应架构上独立启动，检查两套 ABI 名称和网络栈初始化。
 - 动态库在原生 runner 上跑 [`tests/smoke.py`](tests/smoke.py)：检查两套导出名称和 ABI（与 `bridge.h` 一致）、非法 `host` 的拒绝、启动失败后重试与并发启动只成功一次，经本地 HTTP 代理建立隧道并核对 CONNECT 目标与数据往返，用 Chrome 的 TLS 栈连一个公网 HTTPS 站点并完成一次 HTTP 交互，再确认证书名不符时返回 `ERR_CERT_COMMON_NAME_INVALID`。
 - [`sync.yml`](.github/workflows/sync.yml)：每天检查 NaiveProxy 的最新正式版，还没有对应的发布就构建并发布。桥接代码有改动时，提高 [`BRIDGE_REVISION`](BRIDGE_REVISION) 即可在下一次同步时发布新修订。

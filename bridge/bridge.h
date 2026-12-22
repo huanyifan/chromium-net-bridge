@@ -8,7 +8,8 @@
 // 1: proxy tunnels (start/open/read/write/close).
 // 2: adds cnb_open_tls, a direct TLS connection with Chrome's TLS stack.
 // 3: adds cnb_set_option, runtime options given before cnb_start.
-#define CNB_ABI_VERSION 3
+// 4: adds cnb_shutdown_write; the peer's end of data no longer ends ours.
+#define CNB_ABI_VERSION 4
 
 // Define CNB_STATIC when linking the archive. The DLL uses a .def export list
 // so the same Windows object files can also be used by static callers.
@@ -88,6 +89,16 @@ CNB_API void cnb_read(uint64_t stream, size_t size, cnb_done done,
 // ERR_INSUFFICIENT_RESOURCES and may be retried later.
 CNB_API void cnb_write(uint64_t stream, const char* data, size_t size,
                        cnb_done done, void* context);
+
+// ABI 4: end the write side, behind every accepted write: END_STREAM on an
+// HTTP/2 tunnel, FIN on an HTTP/3 one, close_notify on a TLS connection. The
+// callback reports 0 once all of it has left the stream's buffers, so cnb_close
+// no longer cuts it off, or a net error (ERR_NOT_IMPLEMENTED for a tunnel
+// through an HTTP/1.1 proxy). Not while a write's callback is outstanding.
+// Later writes fail; reads go on until the peer ends its side, and a peer that
+// ended its side first can still be written to. Repeating it reports the first
+// result again.
+CNB_API void cnb_shutdown_write(uint64_t stream, cnb_done done, void* context);
 
 CNB_API void cnb_close(uint64_t stream);
 

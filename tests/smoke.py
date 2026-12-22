@@ -15,8 +15,10 @@ Checks, using only the library, a local proxy and the network:
      that cnb_set_option fails with ERR_FAILED;
   4. proxy tunnels: cnb_open through a local HTTP proxy sends a CONNECT for the
      canonical host (lower case, IPv6 in brackets), and data round-trips;
+     cnb_shutdown_write (ABI 4) reports that HTTP/1.1 cannot do it;
   5. a direct TLS connection with Chrome's stack to a public HTTPS host, whose
-     certificate Chromium verifies, followed by an HTTP exchange over it;
+     certificate Chromium verifies, followed by an HTTP exchange over it and
+     cnb_shutdown_write, after which writes fail;
   6. a connection asking for a name the certificate does not cover fails with
      ERR_CERT_COMMON_NAME_INVALID;
   7. in a second process (the runtime starts once per process), a tunnel
@@ -45,6 +47,8 @@ TIMEOUT = 30
 HEADER = Path(__file__).resolve().parent.parent / "bridge" / "bridge.h"
 ERR_FAILED = -2
 ERR_INVALID_ARGUMENT = -4
+ERR_NOT_IMPLEMENTED = -11
+ERR_SOCKET_NOT_CONNECTED = -15
 ERR_CERT_COMMON_NAME_INVALID = -200
 H2_PREFACE = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n" + bytes([0, 0, 0, 4, 0, 0, 0, 0, 0])
 FUNCTIONS = ("abi", "start", "open", "open_tls", "read", "write", "close")
@@ -144,6 +148,12 @@ class Api:
         if self.set_option is not None:
             self.set_option.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
             self.set_option.restype = ctypes.c_int
+        # So did ABI 4.
+        self.shutdown_write = (
+            getattr(lib, "cnb_shutdown_write", None) if prefix == "cnb_" else None)
+        if self.shutdown_write is not None:
+            self.shutdown_write.argtypes = [ctypes.c_uint64, DONE, ctypes.c_void_p]
+            self.shutdown_write.restype = None
 
 
 class ConnectProxy:
@@ -195,6 +205,8 @@ def load(path):
         apis.append(Api(lib, prefix))
     if apis[0].set_option is None:
         fail("missing export: cnb_set_option")
+    if apis[0].shutdown_write is None:
+        fail("missing export: cnb_shutdown_write")
     return apis
 
 
@@ -224,6 +236,20 @@ def write(api, stream, data):
     api.write(stream, data, len(data), call.callback, None)
     if call.wait("write") != len(data):
         fail(f"write: result {call.result}")
+
+
+def shutdown_write(api, stream, expected, what):
+    """End the write side twice (the result stays), then try to write."""
+    for _ in range(2):
+        call = Call()
+        api.shutdown_write(stream, call.callback, None)
+        if call.wait(what) != expected:
+            fail(f"{what}: result {call.result}, expected {expected}")
+    if stream:
+        call = Call()
+        api.write(stream, b"late", 4, call.callback, None)
+        if call.wait("late write") != ERR_SOCKET_NOT_CONNECTED:
+            fail(f"{what}: a later write got {call.result}")
 
 
 def check_hosts(api, started):
@@ -320,7 +346,10 @@ def check_tunnels(api, proxy):
         echo = read_at_least(api, stream, len(payload))
         if echo != payload:
             fail(f"{what}: echoed {echo!r}, expected {payload!r}")
+        # HTTP/1.1 has no way to end one side of a tunnel.
+        shutdown_write(api, stream, ERR_NOT_IMPLEMENTED, "cnb_shutdown_write on HTTP/1.1")
         api.close(stream)
+    shutdown_write(api, 0, ERR_INVALID_ARGUMENT, "cnb_shutdown_write(0)")
     print(f"Tunnels: {len(VALID_HOSTS)} CONNECTs to canonical hosts, data round-trips")
 
 
@@ -339,8 +368,9 @@ def check_tls(api, old):
         kind = "HTTP/1.1 response"
     else:
         fail(f"unexpected reply {reply[:32]!r}")
+    shutdown_write(api, stream, 0, "cnb_shutdown_write on TLS")
     old.close(stream)  # the earlier names drive the same runtime
-    print(f"TLS to {HOST}: certificate verified, {kind}")
+    print(f"TLS to {HOST}: certificate verified, {kind}, write side ended")
 
     _, result = open_stream(api, host, "TLS with a wrong name", tls=True,
                             sni=b"wrong-name.invalid")
