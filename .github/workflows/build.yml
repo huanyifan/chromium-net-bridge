@@ -18,6 +18,10 @@ on:
         description: Publish a GitHub release (main branch only)
         type: boolean
         default: false
+      mac_arm64_runner:
+        description: Runner label for macOS arm64 (another one when GitHub has no machine free)
+        type: string
+        default: macos-26
   workflow_call:
     inputs:
       naiveproxy_tag:
@@ -98,7 +102,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { platform: mac-arm64, os: macos-26, cpu: arm64, lib: libchromium_net_bridge.dylib }
+          - { platform: mac-arm64, os: "${{ inputs.mac_arm64_runner || 'macos-26' }}", cpu: arm64, lib: libchromium_net_bridge.dylib }
           - { platform: mac-x64, os: macos-26-intel, cpu: x64, lib: libchromium_net_bridge.dylib }
           - { platform: win-x64, os: windows-2022, cpu: x64, lib: chromium_net_bridge.dll }
     name: ${{ matrix.platform }}
