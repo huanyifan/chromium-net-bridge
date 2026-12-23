@@ -72,6 +72,25 @@ def prepare(net, edit):
     }
     return;""", 1),
            ))
+    # NaiveProxy pads a RST_STREAM with a DATA frame that has END_STREAM. After
+    # our own END_STREAM that is DATA on a stream already ended, for which a
+    # peer may close the whole connection and every tunnel in it: Rust's h2
+    # does. Such a stream is reset without the padding.
+    change("spdy/spdy_stream.h", [
+        ("  bool IsLocallyClosed() const;\n", """  bool IsLocallyClosed() const;
+
+  // Whether END_STREAM was sent or is queued.
+  bool CnbEndStreamQueued() const {
+    return pending_send_status_ == NO_MORE_DATA_TO_SEND;
+  }
+""", 1)])
+    change("spdy/spdy_session.cc", [
+        ("""  if (session_send_window_size_ >= 72) {
+    constexpr int kNonPaddingSize =""", """  const auto cnb_stream = active_streams_.find(stream_id);
+  const bool cnb_ended = cnb_stream != active_streams_.end() &&
+                         cnb_stream->second->CnbEndStreamQueued();
+  if (!cnb_ended && session_send_window_size_ >= 72) {
+    constexpr int kNonPaddingSize =""", 1)])
 
     # When the peer ended its side before, sending the FIN closes the stream,
     # which its handle reports as ERR_CONNECTION_CLOSED.
