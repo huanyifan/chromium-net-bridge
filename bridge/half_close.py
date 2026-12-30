@@ -4,7 +4,7 @@ Chromium's StreamSocket can only disconnect. Each socket type the bridge opens
 gets its own way to send what its protocol calls end of data, registered in
 cnb::Writers() (cnb_half_close.h) while the socket lives:
 
-  HTTP/2 CONNECT   an empty DATA frame with END_STREAM
+  HTTP/2 CONNECT   a DATA frame of nothing but padding with END_STREAM
   HTTP/3 CONNECT   the QUIC stream's FIN
   TLS              close_notify
 
@@ -90,7 +90,41 @@ def prepare(net, edit):
   const bool cnb_ended = cnb_stream != active_streams_.end() &&
                          cnb_stream->second->CnbEndStreamQueued();
   if (!cnb_ended && session_send_window_size_ >= 72) {
-    constexpr int kNonPaddingSize =""", 1)])
+    constexpr int kNonPaddingSize =""", 1),
+        # Our own END_STREAM takes the place of that padded reset, and its size:
+        # bare, it would be a record of one short length after every upload.
+        ("""  // TODO(mbelshe): reduce memory copies here.
+  DCHECK(buffered_spdy_framer_.get());
+""", """  if (len == 0 && (flags & spdy::DATA_FLAG_FIN) &&
+      session_send_window_size_ >= 72 && stream->send_window_size() >= 72) {
+    const size_t frame_size = base::RandIntInclusive(48, 72);
+    const size_t padding_length = frame_size - spdy::kDataFrameMinimumSize;
+    spdy::SpdyFrameBuilder builder(frame_size);
+    builder.BeginNewFrame(spdy::SpdyFrameType::DATA,
+                          spdy::DATA_FLAG_FIN | spdy::DATA_FLAG_PADDED,
+                          stream_id, padding_length);
+    builder.WriteUInt8(padding_length - 1);
+    const std::string padding(padding_length - 1, 0);
+    builder.WriteBytes(padding.data(), padding.size());
+    DecreaseSendWindowSize(padding_length);
+    *end_stream = true;
+    auto buffer = std::make_unique<SpdyBuffer>(
+        std::make_unique<spdy::SpdySerializedFrame>(builder.take()));
+    buffer->AddConsumeCallback(
+        base::BindRepeating(&SpdySession::OnWriteBufferConsumed,
+                            weak_factory_.GetWeakPtr(), padding_length));
+    return buffer;
+  }
+
+  // TODO(mbelshe): reduce memory copies here.
+  DCHECK(buffered_spdy_framer_.get());
+""", 1)])
+    # The stream takes a sent frame's size for that much of its data.
+    change("spdy/spdy_stream.cc", [
+        ("  pending_send_data_->DidConsume(frame_payload_size);", """\
+  pending_send_data_->DidConsume(
+      std::min(static_cast<int>(frame_payload_size),
+               pending_send_data_->BytesRemaining()));""", 1)])
 
     # When the peer ended its side before, sending the FIN closes the stream,
     # which its handle reports as ERR_CONNECTION_CLOSED.
@@ -120,7 +154,24 @@ def prepare(net, edit):
     stream_->OnFinRead();
   }
   stream_->Reset(quic::QUIC_STREAM_CANCELLED);""", 1),
+               ("  cnb::Writers().emplace(\n", """\
+  cnb::Unacked().emplace(
+      this, base::BindRepeating(
+                [](const QuicProxyClientSocket* self) {
+                  return self->stream_->CnbUnacked();
+                },
+                base::Unretained(this)));
+  cnb::Writers().emplace(
+""", 1),
+               ("  cnb::Writers().erase(this);",
+                "  cnb::Unacked().erase(this);\n  cnb::Writers().erase(this);", 1),
            ))
+    change("quic/quic_chromium_client_stream.h", [
+        ("    bool fin_sent() const;\n", """    bool fin_sent() const;
+    bool CnbUnacked() const {
+      return stream_ && stream_->IsWaitingForAcks();
+    }
+""", 1)])
     # A FIN held back by the congestion window is not buffered data. Reported
     # as written, the reset that follows a disconnect would replace it and make
     # the peer drop the end of the upload.

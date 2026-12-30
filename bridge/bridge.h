@@ -38,7 +38,8 @@ extern "C" {
 //   (never dlclose/FreeLibrary it after a successful start).
 // - cnb_close returns at once; the stream is torn down on the network thread.
 //   Pending callbacks on it complete with ERR_ABORTED. Writes that were already
-//   accepted are still sent for up to 30 seconds, like closing a socket.
+//   accepted are still sent for up to 30 seconds, like closing a socket (over
+//   HTTP/3 until the proxy has acknowledged them).
 typedef void (*cnb_done)(void* context, int result, const char* data);
 
 // The interface version, CNB_ABI_VERSION of the library.
@@ -48,6 +49,10 @@ CNB_API uint32_t cnb_abi(void);
 // HTTP/2, quic://... for HTTP/3) and optional host resolver rules ("MAP host
 // ip"; NULL or "" for none). Returns 0, or a net error. Direct TLS streams do
 // not use the proxy, but a valid one is still required.
+//
+// Tunnels share one connection to the proxy, which first loads the proxy's
+// home page like NaiveProxy does; the tunnels that open it wait for that, for
+// up to 5 seconds once it is connected.
 CNB_API int cnb_start(const char* proxy_url, const char* host_rules);
 
 // ABI 3: set a runtime option; only before cnb_start succeeds. Returns 0,

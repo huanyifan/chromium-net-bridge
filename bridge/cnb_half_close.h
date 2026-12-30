@@ -37,6 +37,21 @@ inline int ShutdownWrite(StreamSocket* socket, CompletionOnceCallback done) {
   return std::move(entry.mapped()).Run(std::move(done));
 }
 
+// The live QUIC sockets, and whether the peer has yet to acknowledge any of
+// what was written to them. Disconnecting one resets its stream, and with that
+// QUIC gives up on such data.
+inline std::map<StreamSocket*, base::RepeatingCallback<bool()>>& Unacked() {
+  static thread_local base::NoDestructor<
+      std::map<StreamSocket*, base::RepeatingCallback<bool()>>>
+      unacked;
+  return *unacked;
+}
+
+inline bool HasUnacked(StreamSocket* socket) {
+  const auto it = Unacked().find(socket);
+  return it != Unacked().end() && it->second.Run();
+}
+
 }  // namespace cnb
 }  // namespace net
 

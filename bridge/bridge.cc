@@ -39,10 +39,19 @@
 #include "net/socket/cnb_half_close.h"
 #include "net/socket/ssl_client_socket.h"
 #include "net/socket/stream_socket.h"
+#include "net/third_party/quiche/src/quiche/quic/platform/api/quic_flags.h"
 #include "net/ssl/ssl_config.h"
 
+#include "base/timer/timer.h"
+#include "net/log/net_log_with_source.h"
+#include "net/quic/quic_session_key.h"
+#include "net/quic/quic_session_pool.h"
 #include "net/socket/client_socket_handle.h"
+#include "net/socket/client_socket_pool_manager.h"
+#include "net/spdy/spdy_session_key.h"
+#include "net/spdy/spdy_session_pool.h"
 #include "net/tools/naive/naive_padding_socket.h"
+#include "net/tools/naive/preamble_getter.h"
 #include "url/scheme_host_port.h"
 #include "url/url_canon.h"
 
@@ -60,6 +69,7 @@ constexpr size_t kMaxChunk = 64 * 1024;
 constexpr size_t kQueueLimit = 256 * 1024;
 // A closed tunnel still sends what was queued, for at most this long.
 constexpr base::TimeDelta kLingerLimit = base::Seconds(30);
+constexpr base::TimeDelta kAckCheckPeriod = base::Milliseconds(5);
 // Bytes cnb_write has copied that the network thread has not taken in yet, over
 // all streams. The per-stream queue limit only applies once a write reaches the
 // network thread; this bounds the copies posted to it before that. A write past
@@ -171,18 +181,47 @@ struct Completion {
   }
 };
 
-// Chromium advertises 15 MiB per QUIC connection and 6 MiB per stream.
-// PartitionConnectionsByNetworkIsolationKey is enabled below. Reuse a key
-// only while two streams can fit, including pending opens and lingering writes.
-// All reservations and releases run on the network thread.
-struct QuicPartition {
-  net::NetworkAnonymizationKey key =
-      net::NetworkAnonymizationKey::CreateTransient();
-  size_t active = 0;
+// How long the tunnels wait for the page visit that opens a connection. The
+// visit goes on behind them after that.
+constexpr base::TimeDelta kVisitLimit = base::Seconds(5);
+// Chromium advertises 15 MiB per QUIC connection and 6 MiB per stream, so a
+// connection has room for two tunnels whose caller stopped reading.
+constexpr size_t kStalledLimit = 2;
+// Servers commonly allow 100 streams per connection; Chromium leaves tunnels
+// past that waiting for another to end. The rest is for the page requests.
+constexpr size_t kTunnelLimit = 80;
+// NaiveProxy closes connections without streams this often.
+constexpr base::TimeDelta kIdleCheckPeriod = base::Minutes(1);
+
+// One connection to an HTTP/2 or HTTP/3 proxy, used the way NaiveProxy uses its
+// own (NaiveProxy::DoAcceptComplete, with the default of one connection): it
+// starts with a visit to the proxy's web site, as a browser's would, and
+// carries every tunnel, each beside another request for a part of that page.
+// After NaiveProxy's `tunnel_timeout` new tunnels go to a new connection.
+//
+// What NaiveProxy does not do: tunnels that find the connection gone wait for a
+// new one and its visit, rather than each making their own. And there is a
+// second connection for new tunnels while the first has kTunnelLimit of them,
+// or, with QUIC, kStalledLimit stalled ones, which could leave the rest without
+// a receive window.
+struct ProxySession {
+  // Chromium keeps the connections of different keys apart
+  // (PartitionConnectionsByNetworkIsolationKey is enabled below).
+  net::NetworkAnonymizationKey key;
+  base::TimeTicks deadline;
+  std::unique_ptr<net::PreambleGetter> visit;  // Refers to `key`.
+  uint64_t visits = 0;     // Tells the callbacks of one visit from another's.
+  bool visiting = false;   // Tunnels wait for the visit.
+  bool visited = false;    // It is done, and no tunnel has followed it yet.
+  bool plain = false;      // The proxy speaks HTTP/1.1: a connection per tunnel.
+  uint64_t first = 0;      // The tunnel making the connection, if no visit did.
+  std::deque<uint64_t> waiting;
+  size_t tunnels = 0;
 };
 
 struct Tunnel {
-  std::optional<size_t> quic_partition;
+  uint64_t session = 0;  // Its key in Runtime::sessions_; 0 without one.
+  url::SchemeHostPort endpoint;
   // Proxy tunnels: padding wraps the socket held by handle and must be
   // destroyed first (members are destroyed in reverse order).
   net::ClientSocketHandle handle;
@@ -239,6 +278,16 @@ class Runtime {
         "chromium_net_bridge");
     url::AddStandardScheme("quic",
                            url::SCHEME_WITH_HOST_PORT_AND_USER_INFORMATION);
+    // As naive_proxy_bin.cc sets them. Tunnels ignore these limits but count
+    // towards them, and the page requests obey them.
+    using Pools = net::ClientSocketPoolManager;
+    constexpr auto kPool = net::HttpNetworkSession::SocketPoolType::kNormal;
+    Pools::set_socket_soft_cap_per_pool_for_test(
+        kPool, kDefaultMaxSocketsPerPool * kExpectedMaxUsers);
+    Pools::set_max_sockets_per_proxy_chain(
+        kPool, kDefaultMaxSocketsPerPool * kExpectedMaxUsers);
+    Pools::set_max_sockets_per_group_for_test(
+        kPool, kDefaultMaxSocketsPerGroup * kExpectedMaxUsers);
     running_ = io_thread_.StartWithOptions(
         base::Thread::Options(base::MessagePumpType::IO, 0));
   }
@@ -286,38 +335,30 @@ class Runtime {
       done.Complete(net::ERR_ADDRESS_INVALID);
       return;
     }
+    if (endpoint.host() == "preamble") {
+      // NaiveProxy's name for its page visits, which no tunnel may pass for.
+      done.Complete(net::ERR_NAME_NOT_RESOLVED);
+      return;
+    }
     auto tunnel = std::make_unique<Tunnel>();
     tunnel->open = done;
-    net::NetworkAnonymizationKey key;
-    if (config_.proxy_chains.front().Last().is_quic()) {
-      size_t index = 0;
-      while (index < partitions_.size() && partitions_[index].active >= 2) {
-        ++index;
-      }
-      if (index == partitions_.size()) {
-        partitions_.emplace_back();
-      }
-      auto& partition = partitions_[index];
-      ++partition.active;
-      tunnel->quic_partition = index;
-      key = partition.key;
-    }
-    auto* handle = &tunnel->handle;
+    tunnel->endpoint = std::move(endpoint);
+    auto* raw = tunnel.get();
     tunnels_.emplace(id, std::move(tunnel));
-
-    auto* session = context_->http_transaction_factory()->GetSession();
-    net::ProxyInfo proxy;
-    proxy.UseProxyChain(config_.proxy_chains.front());
-    const int result = net::InitSocketHandleForHttpRequest(
-        std::move(endpoint), net::LOAD_IGNORE_LIMITS, net::MAXIMUM_PRIORITY,
-        session, proxy, {}, net::PRIVACY_MODE_DISABLED, std::move(key),
-        net::SecureDnsPolicy::kDisable, net::SocketTag(),
-        net::handles::kInvalidNetworkHandle, net::NetLogWithSource(), handle,
-        base::BindOnce(&Runtime::Opened, base::Unretained(this), id),
-        net::ClientSocketPool::ProxyAuthCallback());
-    if (result != net::ERR_IO_PENDING) {
-      Opened(id, result);
+    if (!ProxyServer().is_secure_http_like()) {
+      Connect(id, net::NetworkAnonymizationKey());
+      return;
     }
+    const uint64_t session_id = PickSession();
+    auto& session = sessions_.at(session_id);
+    raw->session = session_id;
+    ++session.tunnels;
+    session.waiting.push_back(id);
+    if (!session.plain && !session.visiting && !session.first &&
+        !HasConnection(session)) {
+      Visit(session_id);
+    }
+    Admit(session_id);
   }
 
   void Read(uint64_t id, size_t size, Completion done) {
@@ -390,12 +431,33 @@ class Runtime {
     tunnel->finish.Complete(net::ERR_ABORTED);
     const bool unsent = !tunnel->outgoing.empty() ||
                         (tunnel->finishing && tunnel->finish_result > 0);
-    if (unsent && !tunnel->send_error && (tunnel->socket || tunnel->direct)) {
+    if ((unsent || HasUnacked(*tunnel)) && !tunnel->send_error &&
+        (tunnel->socket || tunnel->direct)) {
       tunnel->closing = true;
       io_thread_.task_runner()->PostDelayedTask(
           FROM_HERE,
           base::BindOnce(&Runtime::Destroy, base::Unretained(this), id),
           kLingerLimit);
+      if (!unsent) {
+        Leave(id);
+      }
+      return;
+    }
+    Destroy(id);
+  }
+
+  static bool HasUnacked(const Tunnel& tunnel) {
+    return net::cnb::HasUnacked(tunnel.handle.socket());
+  }
+
+  // Destroy a closing tunnel that has sent everything, once that has arrived.
+  void Leave(uint64_t id) {
+    auto* tunnel = Find(id);
+    if (tunnel && !tunnel->send_error && HasUnacked(*tunnel)) {
+      io_thread_.task_runner()->PostDelayedTask(
+          FROM_HERE,
+          base::BindOnce(&Runtime::Leave, base::Unretained(this), id),
+          kAckCheckPeriod);
       return;
     }
     Destroy(id);
@@ -419,8 +481,9 @@ class Runtime {
       connection->Disconnect();
     }
     tunnel->handle.Reset();
-    if (tunnel->quic_partition) {
-      --partitions_[*tunnel->quic_partition].active;
+    if (tunnel->session) {
+      --sessions_.at(tunnel->session).tunnels;
+      Settle(tunnel->session, id, net::ERR_ABORTED);
     }
     tunnel->open.Complete(net::ERR_ABORTED);
     tunnel->read.Complete(net::ERR_ABORTED);
@@ -456,6 +519,178 @@ class Runtime {
  private:
   net::HttpNetworkSession* Session() {
     return context_->http_transaction_factory()->GetSession();
+  }
+
+  const net::ProxyServer& ProxyServer() const {
+    return config_.proxy_chains.front().Last();
+  }
+
+  // Whether the connection is up and takes streams (the opposite of
+  // NaiveProxy::WillCreateSession).
+  bool HasConnection(const ProxySession& session) {
+    const net::ProxyServer& server = ProxyServer();
+    const net::ProxyChain before = config_.proxy_chains.front().SplitLast().first;
+    if (server.is_quic()) {
+      return Session()->quic_session_pool()->CanUseExistingSession(
+          net::QuicSessionKey(
+              server.host_port_pair(), net::PRIVACY_MODE_DISABLED, before,
+              net::SessionUsage::kProxy, net::SocketTag(), session.key,
+              net::SecureDnsPolicy::kDisable, /*require_dns_https_alpn=*/false,
+              /*disable_cert_verification_network_fetches=*/true,
+              net::handles::kInvalidNetworkHandle),
+          url::SchemeHostPort("https", server.GetHost(), server.GetPort(),
+                              url::SchemeHostPort::ALREADY_CANONICALIZED));
+    }
+    return !!Session()->spdy_session_pool()->FindAvailableSession(
+        net::SpdySessionKey(server.host_port_pair(),
+                            net::PRIVACY_MODE_DISABLED, before,
+                            net::SessionUsage::kProxy, net::SocketTag(),
+                            session.key, net::SecureDnsPolicy::kDisable,
+                            /*disable_cert_verification_network_fetches=*/true,
+                            net::handles::kInvalidNetworkHandle),
+        /*enable_ip_based_pooling_for_h2=*/false, /*is_websocket=*/false,
+        net_log_);
+  }
+
+  bool HasRoom(uint64_t session_id) const {
+    if (sessions_.at(session_id).tunnels >= kTunnelLimit) {
+      return false;
+    }
+    if (!ProxyServer().is_quic()) {
+      return true;
+    }
+    return static_cast<size_t>(std::count_if(
+               tunnels_.begin(), tunnels_.end(), [&](const auto& entry) {
+                 const Tunnel& tunnel = *entry.second;
+                 return tunnel.session == session_id && tunnel.pump_end > 0 &&
+                        tunnel.queued.size() - tunnel.queued_offset >=
+                            kQueueLimit;
+               })) < kStalledLimit;
+  }
+
+  // The connection for a new tunnel, which may not be up yet.
+  uint64_t PickSession() {
+    const auto now = base::TimeTicks::Now();
+    for (auto it = sessions_.begin(); it != sessions_.end();) {
+      if (now <= it->second.deadline) {
+        ++it;
+      } else if (it->second.tunnels) {
+        it->second.visit.reset();  // Only its open tunnels are left.
+        ++it;
+      } else {
+        it = sessions_.erase(it);
+      }
+    }
+    for (const auto& [id, session] : sessions_) {
+      if (now <= session.deadline && HasRoom(id)) {
+        return id;
+      }
+    }
+    const uint64_t id = ++last_session_;
+    auto& session = sessions_[id];
+    if (id > 1) {
+      session.key = net::NetworkAnonymizationKey::CreateTransient();
+    }
+    session.deadline = now + base::Seconds(config_.tunnel_timeout);
+    return id;
+  }
+
+  void Visit(uint64_t session_id) {
+    auto& session = sessions_.at(session_id);
+    session.visiting = true;
+    const uint64_t visit = ++session.visits;
+    session.visit = std::make_unique<net::PreambleGetter>(
+        proxy_, Session(), session.key, net_log_);
+    const int result = session.visit->Start(base::BindRepeating(
+        &Runtime::Visited, base::Unretained(this), session_id, visit));
+    if (result != net::ERR_IO_PENDING) {
+      Visited(session_id, visit, result);
+      return;
+    }
+    io_thread_.task_runner()->PostDelayedTask(
+        FROM_HERE,
+        base::BindOnce(&Runtime::Visited, base::Unretained(this), session_id,
+                       visit, net::ERR_IO_PENDING),
+        kVisitLimit);
+  }
+
+  // The visit is over, or has taken kVisitLimit (ERR_IO_PENDING). Like in
+  // NaiveProxy, tunnels go ahead whether or not it succeeded.
+  void Visited(uint64_t session_id, uint64_t visit, int result) {
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end() || !it->second.visiting ||
+        it->second.visits != visit) {
+      return;
+    }
+    if (result == net::ERR_IO_PENDING && !HasConnection(it->second)) {
+      // Still connecting. A tunnel would only start a second connection.
+      io_thread_.task_runner()->PostDelayedTask(
+          FROM_HERE,
+          base::BindOnce(&Runtime::Visited, base::Unretained(this), session_id,
+                         visit, result),
+          base::Seconds(1));
+      return;
+    }
+    it->second.visiting = false;
+    it->second.visited = true;
+    // May run inside the visit, which the tunnels below can restart.
+    Post(&Runtime::Admit, session_id);
+  }
+
+  // Connect the waiting tunnels: all of them once there is a connection, else
+  // one, to make it.
+  void Admit(uint64_t session_id) {
+    while (true) {
+      auto it = sessions_.find(session_id);
+      if (it == sessions_.end() || it->second.visiting ||
+          it->second.waiting.empty()) {
+        return;
+      }
+      auto& session = it->second;
+      const bool up = !session.plain && HasConnection(session);
+      if (!up && !session.plain && session.first) {
+        return;
+      }
+      const uint64_t id = session.waiting.front();
+      session.waiting.pop_front();
+      if (!Find(id)) {
+        continue;
+      }
+      if (!std::exchange(session.visited, false) && up && session.visit) {
+        session.visit->StartOne();
+      }
+      if (!up) {
+        session.first = id;
+      }
+      Connect(id, session.key);
+    }
+  }
+
+  // `id` is open, or failed: those waiting for the connection it makes go on.
+  void Settle(uint64_t session_id, uint64_t id, int result) {
+    auto it = sessions_.find(session_id);
+    if (it == sessions_.end() || it->second.first != id) {
+      return;
+    }
+    it->second.first = 0;
+    if (result == net::OK && !HasConnection(it->second)) {
+      it->second.plain = true;
+    }
+    Post(&Runtime::Admit, session_id);
+  }
+
+  void Connect(uint64_t id, const net::NetworkAnonymizationKey& key) {
+    auto* tunnel = Find(id);
+    const int result = net::InitSocketHandleForHttpRequest(
+        tunnel->endpoint, net::LOAD_IGNORE_LIMITS, net::MAXIMUM_PRIORITY,
+        Session(), proxy_, {}, net::PRIVACY_MODE_DISABLED, key,
+        net::SecureDnsPolicy::kDisable, net::SocketTag(),
+        net::handles::kInvalidNetworkHandle, net_log_, &tunnel->handle,
+        base::BindOnce(&Runtime::Opened, base::Unretained(this), id),
+        net::ClientSocketPool::ProxyAuthCallback());
+    if (result != net::ERR_IO_PENDING) {
+      Opened(id, result);
+    }
   }
 
   void Fail(uint64_t id, int result) {
@@ -500,6 +735,12 @@ class Runtime {
     ssl_config.alpn_protos = session->GetAlpnProtos();
     ssl_config.application_settings = session->GetApplicationSettings();
     ssl_config.privacy_mode = net::PRIVACY_MODE_DISABLED;
+    // As SSLConnectJob does, for the same ClientHello.
+    const net::SSLContextConfig& context = session->ssl_client_context()->config();
+    if (context.ShouldAdvertiseTrustAnchorIDs()) {
+      ssl_config.trust_anchor_ids = context.SelectAllTrustAnchorIDs();
+    }
+    ssl_config.server_padding_to_request = context.RequestServerPadding();
     tunnel->direct =
         net::ClientSocketFactory::GetDefaultFactory()->CreateSSLClientSocket(
             session->ssl_client_context(), std::move(tunnel->transport),
@@ -557,6 +798,16 @@ class Runtime {
     cert_context_ = std::move(cert_context);
     cert_fetcher_ = std::move(cert_fetcher);
     context_ = std::move(context);
+    proxy_.UseProxyChain(config_.proxy_chains.front());
+    proxy_.set_traffic_annotation(
+        net::MutableNetworkTrafficAnnotationTag(kTrafficAnnotation));
+    net_log_ = net::NetLogWithSource::Make(log, net::NetLogSourceType::NONE);
+    idle_timer_.Start(FROM_HERE, kIdleCheckPeriod,
+                      base::BindRepeating(
+                          [](Runtime* self) {
+                            self->Session()->CloseIdleConnections("Idle");
+                          },
+                          base::Unretained(this)));
     return true;
   }
 
@@ -581,6 +832,9 @@ class Runtime {
       } else {
         result = net::ERR_FAILED;
       }
+    }
+    if (tunnel->session) {
+      Settle(tunnel->session, id, result);
     }
     tunnel->open.Complete(result);
     if (result != net::OK) {
@@ -686,7 +940,7 @@ class Runtime {
           return;
         }
         if (tunnel->closing) {
-          Destroy(id);
+          Leave(id);
         }
         return;
       }
@@ -720,7 +974,7 @@ class Runtime {
     tunnel->finish_result = result;
     tunnel->finish.Complete(result);
     if (tunnel->closing) {
-      Post(&Runtime::Destroy, id);
+      Post(&Runtime::Leave, id);
     }
   }
 
@@ -768,7 +1022,11 @@ class Runtime {
   std::unique_ptr<net::URLRequestContext> cert_context_;
   scoped_refptr<net::CertNetFetcherURLRequest> cert_fetcher_;
   std::unique_ptr<net::URLRequestContext> context_;
-  std::deque<QuicPartition> partitions_;
+  net::ProxyInfo proxy_;
+  net::NetLogWithSource net_log_;
+  base::RepeatingTimer idle_timer_;
+  std::map<uint64_t, ProxySession> sessions_;
+  uint64_t last_session_ = 0;
   std::map<uint64_t, std::unique_ptr<Tunnel>> tunnels_;
 };
 
@@ -804,6 +1062,12 @@ void ApplyCongestionControl(std::string_view name) {
                          name == "bbr2" ? "true" : "false");
   net::SetQuicFlagByName("FLAGS_quiche_reloadable_flag_quic_default_to_bbr",
                          name == "bbr" ? "true" : "false");
+  if (name == "bbr2") {
+    // Pairs of packets always go out together, as they do with CUBIC on all but
+    // the slowest paths. BBR's estimate stays below this limit (1200) for as
+    // long as there is little to send.
+    SetQuicFlag(quic_lumpy_pacing_min_bandwidth_kbps, 0);
+  }
 }
 
 }  // namespace
