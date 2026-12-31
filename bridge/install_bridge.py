@@ -30,6 +30,10 @@ QUICHE_FLAGS = (
     "quiche_reloadable_flag_quic_default_to_bbr_v2",
 )
 BBR2 = "net/third_party/quiche/src/quiche/quic/core/congestion_control/bbr2_sender.cc"
+# What bridge.cc looks up by name to see how much receive window an HTTP/2
+# connection has left; without it, one that has none would still get tunnels.
+SPDY_SESSION = "net/spdy/spdy_session.cc"
+SPDY_WINDOW = '.Set("recv_window_size", session_recv_window_size_)'
 
 
 def exported_symbols(here=HERE):
@@ -90,7 +94,8 @@ def install(source):
     # Read and check everything before changing anything.
     symbols = exported_symbols()
     check_quiche_flags(source)
-    contents = {dest: (HERE / src).read_bytes() for src, dest in FILES}
+    edit((source / SPDY_SESSION).read_text(), ((SPDY_WINDOW, SPDY_WINDOW, 1),), SPDY_SESSION)
+    contents ={dest: (HERE / src).read_bytes() for src, dest in FILES}
     # Mach-O: ld64 takes the C names with their leading underscore.
     contents[EXPORTS_LIST] = "".join(f"_{s}\n" for s in symbols).encode()
     contents[EXPORTS_DEF] = ("EXPORTS\n" + "\n".join(symbols) + "\n").encode()

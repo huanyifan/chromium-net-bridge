@@ -41,7 +41,7 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 首页访问比 NaiveProxy 更接近 Chrome（[`page_requests.py`](bridge/page_requests.py)）：首次加载的图片用 GET 而不是 HEAD，文件都读完而不是中途重置；HTTP/3 的优先级帧与请求同在一个包里。
 
-与 NaiveProxy 不同之处：连接断开后到达的多条隧道等同一条新连接，不各自新建；一条连接上已有 80 条隧道，或者 QUIC 连接上已有两条隧道停读（当前 Chromium 的每条流有 6 MiB 接收窗口，连接共享 15 MiB）时，新隧道使用另一条连接。HTTP/1.1 代理和直连 TLS 不受影响。
+与 NaiveProxy 不同之处：连接断开后到达的多条隧道等同一条新连接，不各自新建；一条连接上已有 80 条隧道，或者调用方停读的隧道快占满连接的接收窗口时，新隧道使用另一条连接。后者对 QUIC 是已有两条隧道停读（当前 Chromium 的每条流有 6 MiB 接收窗口，连接共享 15 MiB），对 HTTP/2 是连接的窗口剩不到 60 MiB（每条流 64 MiB，连接共享 128 MiB，所以只有一条隧道停读时不会发生）；停读的隧道恢复读取或关闭后，新隧道回到原来的连接。没有这一条，新隧道会收不到数据。每条停读的 HTTP/2 隧道最多占用 64 MiB 内存。HTTP/1.1 代理和直连 TLS 不受影响。
 
 | ABI | 函数 |
 |---|---|

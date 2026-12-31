@@ -48,6 +48,7 @@
 #include "net/quic/quic_session_pool.h"
 #include "net/socket/client_socket_handle.h"
 #include "net/socket/client_socket_pool_manager.h"
+#include "net/spdy/spdy_session.h"
 #include "net/spdy/spdy_session_key.h"
 #include "net/spdy/spdy_session_pool.h"
 #include "net/tools/naive/naive_padding_socket.h"
@@ -187,6 +188,8 @@ constexpr base::TimeDelta kVisitLimit = base::Seconds(5);
 // Chromium advertises 15 MiB per QUIC connection and 6 MiB per stream, so a
 // connection has room for two tunnels whose caller stopped reading.
 constexpr size_t kStalledLimit = 2;
+// What an HTTP/2 connection may hold for tunnels that are being read.
+constexpr int kPassingLimit = 4 * 1024 * 1024;
 // Servers commonly allow 100 streams per connection; Chromium leaves tunnels
 // past that waiting for another to end. The rest is for the page requests.
 constexpr size_t kTunnelLimit = 80;
@@ -202,8 +205,8 @@ constexpr base::TimeDelta kIdleCheckPeriod = base::Minutes(1);
 // What NaiveProxy does not do: tunnels that find the connection gone wait for a
 // new one and its visit, rather than each making their own. And there is a
 // second connection for new tunnels while the first has kTunnelLimit of them,
-// or, with QUIC, kStalledLimit stalled ones, which could leave the rest without
-// a receive window.
+// or while callers that stopped reading leave the rest little of its receive
+// window (HasWindow).
 struct ProxySession {
   // Chromium keeps the connections of different keys apart
   // (PartitionConnectionsByNetworkIsolationKey is enabled below).
@@ -525,25 +528,12 @@ class Runtime {
     return config_.proxy_chains.front().Last();
   }
 
-  // Whether the connection is up and takes streams (the opposite of
-  // NaiveProxy::WillCreateSession).
-  bool HasConnection(const ProxySession& session) {
-    const net::ProxyServer& server = ProxyServer();
-    const net::ProxyChain before = config_.proxy_chains.front().SplitLast().first;
-    if (server.is_quic()) {
-      return Session()->quic_session_pool()->CanUseExistingSession(
-          net::QuicSessionKey(
-              server.host_port_pair(), net::PRIVACY_MODE_DISABLED, before,
-              net::SessionUsage::kProxy, net::SocketTag(), session.key,
-              net::SecureDnsPolicy::kDisable, /*require_dns_https_alpn=*/false,
-              /*disable_cert_verification_network_fetches=*/true,
-              net::handles::kInvalidNetworkHandle),
-          url::SchemeHostPort("https", server.GetHost(), server.GetPort(),
-                              url::SchemeHostPort::ALREADY_CANONICALIZED));
-    }
-    return !!Session()->spdy_session_pool()->FindAvailableSession(
-        net::SpdySessionKey(server.host_port_pair(),
-                            net::PRIVACY_MODE_DISABLED, before,
+  // The HTTP/2 connection, if it is up and takes streams.
+  base::WeakPtr<net::SpdySession> FindSpdySession(const ProxySession& session) {
+    return Session()->spdy_session_pool()->FindAvailableSession(
+        net::SpdySessionKey(ProxyServer().host_port_pair(),
+                            net::PRIVACY_MODE_DISABLED,
+                            config_.proxy_chains.front().SplitLast().first,
                             net::SessionUsage::kProxy, net::SocketTag(),
                             session.key, net::SecureDnsPolicy::kDisable,
                             /*disable_cert_verification_network_fetches=*/true,
@@ -552,12 +542,44 @@ class Runtime {
         net_log_);
   }
 
-  bool HasRoom(uint64_t session_id) const {
-    if (sessions_.at(session_id).tunnels >= kTunnelLimit) {
-      return false;
+  // Whether the connection is up and takes streams (the opposite of
+  // NaiveProxy::WillCreateSession).
+  bool HasConnection(const ProxySession& session) {
+    const net::ProxyServer& server = ProxyServer();
+    if (server.is_quic()) {
+      return Session()->quic_session_pool()->CanUseExistingSession(
+          net::QuicSessionKey(
+              server.host_port_pair(), net::PRIVACY_MODE_DISABLED,
+              config_.proxy_chains.front().SplitLast().first,
+              net::SessionUsage::kProxy, net::SocketTag(), session.key,
+              net::SecureDnsPolicy::kDisable, /*require_dns_https_alpn=*/false,
+              /*disable_cert_verification_network_fetches=*/true,
+              net::handles::kInvalidNetworkHandle),
+          url::SchemeHostPort("https", server.GetHost(), server.GetPort(),
+                              url::SchemeHostPort::ALREADY_CANONICALIZED));
     }
+    return !!FindSpdySession(session);
+  }
+
+  // Whether the connection can bring a new tunnel its data, beside those whose
+  // caller reads slowly or not at all.
+  bool HasWindow(uint64_t session_id) {
     if (!ProxyServer().is_quic()) {
-      return true;
+      const auto connection = FindSpdySession(sessions_.at(session_id));
+      if (!connection) {
+        return true;  // A new one will have it.
+      }
+      // Chromium grants the peer more once half of the window has been read, or
+      // five seconds after the last time. With less than half to go round, a
+      // fast download can use it up before either, and nothing comes any more.
+      // naive_proxy_bin.cc gives a tunnel half of the window at most, so it
+      // takes two unread ones to get here, never one.
+      const int limit = static_cast<int>(
+          Session()->params().spdy_session_max_recv_window_size);
+      const int left = connection->GetInfoAsValue()
+                           .FindInt("recv_window_size")
+                           .value_or(limit);
+      return left >= limit / 2 - kPassingLimit;
     }
     return static_cast<size_t>(std::count_if(
                tunnels_.begin(), tunnels_.end(), [&](const auto& entry) {
@@ -566,6 +588,11 @@ class Runtime {
                         tunnel.queued.size() - tunnel.queued_offset >=
                             kQueueLimit;
                })) < kStalledLimit;
+  }
+
+  bool HasRoom(uint64_t session_id) {
+    return sessions_.at(session_id).tunnels < kTunnelLimit &&
+           HasWindow(session_id);
   }
 
   // The connection for a new tunnel, which may not be up yet.
