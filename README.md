@@ -33,7 +33,15 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 见 [`bridge/bridge.h`](bridge/bridge.h)。负数结果是 Chromium 的 net 错误码（`net/base/net_error_list.h`）。
 
-通过 `quic://` 建立的隧道按 Chromium 的网络匿名化键分组，每组最多两条并发隧道。当前 Chromium 为每条流分配 6 MiB 初始接收窗口，连接共享 15 MiB。分组可避免多条停读的流耗尽其他组的连接额度。建连中的隧道和正在排空写队列的隧道仍占用名额，销毁后名额可复用。高并发会使用更多 QUIC 连接。HTTP/2 和直连 TLS 的行为保持不变。
+经代理的隧道与 NaiveProxy 一样使用外层连接：
+
+- 所有隧道共用一条 HTTP/2 或 HTTP/3 连接，30 分钟后新隧道改用新连接，没有流的连接每分钟清理一次。
+- 每条新连接先像浏览器那样访问代理的首页及其样式、脚本和图片（NaiveProxy 的 `PreambleGetter`），隧道等首页结束后再建立，最多等 5 秒；此后每条新隧道都伴随一次对这些路径的随机请求。
+- 隧道的 END_STREAM 帧填充到 48–72 字节，与 NaiveProxy 关闭隧道时的长度相同。
+
+首页访问比 NaiveProxy 更接近 Chrome（[`page_requests.py`](bridge/page_requests.py)）：首次加载的图片用 GET 而不是 HEAD，文件都读完而不是中途重置；HTTP/3 的优先级帧与请求同在一个包里。
+
+与 NaiveProxy 不同之处：连接断开后到达的多条隧道等同一条新连接，不各自新建；一条连接上已有 80 条隧道，或者 QUIC 连接上已有两条隧道停读（当前 Chromium 的每条流有 6 MiB 接收窗口，连接共享 15 MiB）时，新隧道使用另一条连接。HTTP/1.1 代理和直连 TLS 不受影响。
 
 | ABI | 函数 |
 |---|---|
@@ -48,7 +56,7 @@ gh attestation verify chromium-net-bridge-<版本>-linux-x64.tar.xz -R huanyifan
 
 | 名称 | 取值 | 作用 |
 |---|---|---|
-| `quic_congestion_control` | `cubic`（不设时 Chromium 的默认）、`bbr`、`bbr2` | 运行时新建的 QUIC 连接使用的拥塞控制算法，经由 QUICHE 的进程级标志 `quic_default_to_bbr` / `quic_default_to_bbr_v2` 设置。`install_bridge.py` 会检查这两个标志在所用源码中存在，否则拒绝安装，避免按名称设置时被静默忽略 |
+| `quic_congestion_control` | `cubic`（不设时 Chromium 的默认）、`bbr`、`bbr2` | 运行时新建的 QUIC 连接使用的拥塞控制算法，经由 QUICHE 的进程级标志 `quic_default_to_bbr` / `quic_default_to_bbr_v2` 设置。`install_bridge.py` 会检查这两个标志在所用源码中存在，否则拒绝安装，避免按名称设置时被静默忽略。`bbr2` 的起步速率改为每个往返两个窗口，与 `cubic` 相同，否则数据不多时同时新建的隧道会合用 QUIC 包 |
 
 调用约定：
 

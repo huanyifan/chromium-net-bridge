@@ -29,6 +29,7 @@ QUICHE_FLAGS = (
     "quiche_reloadable_flag_quic_default_to_bbr",
     "quiche_reloadable_flag_quic_default_to_bbr_v2",
 )
+BBR2 = "net/third_party/quiche/src/quiche/quic/core/congestion_control/bbr2_sender.cc"
 
 
 def exported_symbols(here=HERE):
@@ -166,7 +167,17 @@ shared_library("{TARGET}") {{
     ), "build.sh")
 
     import half_close
+    import page_requests
     changes = half_close.prepare(net, edit)
+    page_requests.prepare(net, edit, changes)
+    # BBRv2 starts at one window per round trip, CUBIC at two, and an upload too
+    # small to measure the path by keeps that rate: several tunnels opening at
+    # once would share packets where NaiveProxy's (CUBIC) each send their own.
+    changes[source / BBR2] = edit((source / BBR2).read_text(), (
+        ("    pacing_rate_ = QuicBandwidth::FromBytesAndTimeDelta(cwnd_, model_.MinRtt());",
+         "    pacing_rate_ =\n"
+         "        QuicBandwidth::FromBytesAndTimeDelta(2 * cwnd_, model_.MinRtt());", 1),
+    ), BBR2)
     for path, text in changes.items():
         path.write_text(text)
     for dest, data in contents.items():
